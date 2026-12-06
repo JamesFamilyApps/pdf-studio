@@ -220,7 +220,8 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
   <nav class="menus">
     <div class="menu"><button class="mt">File</button><div class="mi">
       <button data-click="#bOpen" data-i="open">Open…<kbd>Ctrl+O</kbd></button>
-      <button data-click="#bSave" data-i="save" data-need>Save as PDF<kbd>Ctrl+S</kbd></button>
+      <button data-click="#bSave" data-i="save" data-need>Save<kbd>Ctrl+S</kbd></button>
+      <button data-act="saveas" data-i="save" data-need>Save As…<kbd>Ctrl+Shift+S</kbd></button>
       <button data-click="#bPrint" data-i="print" data-need>Print…<kbd>Ctrl+P</kbd></button>
       <hr>
       <button data-act="close" data-i="x" data-need>Close file</button>
@@ -268,7 +269,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 <div id="toolbar">
   <button class="ib primary" id="bOpen" title="Open a PDF or picture (Ctrl+O)" style="border-radius:16px;padding:0 14px;height:30px"><span>Open</span></button>
   <span class="sep"></span>
-  <button class="ib" id="bSave" title="Save the edited PDF (Ctrl+S)" data-i="save" disabled></button>
+  <button class="ib" id="bSave" title="Save (Ctrl+S) — Ctrl+Shift+S to choose a new name or folder" data-i="save" disabled></button>
   <button class="ib" id="bPrint" title="Print (Ctrl+P)" data-i="print" disabled></button>
   <span class="sep"></span>
   <button class="ib" id="bUndo" title="Undo (Ctrl+Z)" data-i="undo" disabled></button>
@@ -1017,10 +1018,34 @@ function download(bytes,name){
   const url=URL.createObjectURL(new Blob([bytes],{type:'application/pdf'})),a=document.createElement('a');
   a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),20000);
 }
-async function savePdf(pages,name){
-  if(!S.pages.length)return;commitTyping();busy(true,'Saving…');
-  try{const bytes=await buildPdf(pages||S.pages);download(bytes,name||S.name+'-edited.pdf');if(!pages){S.dirty=false;updateUI()}toast('Saved to your Downloads folder')}
-  catch(e){console.error(e);toast('Sorry, saving failed: '+(e.message||e),6000)}
+/* Save: in Chrome/Edge a real "Save as" window lets you pick the folder and name; elsewhere it downloads. */
+const canPick='showSaveFilePicker' in window;
+async function pickFile(name){
+  try{return await showSaveFilePicker({suggestedName:name,types:[{description:'PDF document',accept:{'application/pdf':['.pdf']}}]})}
+  catch(e){if(e&&e.name==='AbortError')return 'cancel';console.warn('save picker unavailable',e);return null}
+}
+async function savePdf(pages,name,saveAs){
+  if(!S.pages.length)return;commitTyping();
+  const whole=!pages;let handle=null,reused=false;
+  if(canPick){
+    if(whole&&!saveAs&&S.handle){handle=S.handle;reused=true}
+    else{const h=await pickFile(name||(S.name+(S.handle?'':'-edited')+'.pdf'));if(h==='cancel')return;handle=h}
+  }
+  busy(true,'Saving…');
+  try{
+    const bytes=await buildPdf(pages||S.pages);
+    if(handle){
+      const w=await handle.createWritable();await w.write(bytes);await w.close();
+      if(whole){S.handle=handle;S.name=handle.name.replace(/\.pdf$/i,'')||S.name}
+      toast('Saved as '+handle.name);
+    }else{download(bytes,name||S.name+'-edited.pdf');toast('Saved to your Downloads folder (check your browser\'s download settings to choose a different folder)',5000)}
+    if(whole){S.dirty=false;updateUI()}
+  }catch(e){
+    console.error(e);busy(false);
+    if(handle&&!reused){try{await handle.remove()}catch(_){}}
+    if(reused){S.handle=null;toast('Couldn\'t save to the same file — please choose where to save it.',4000);return savePdf(pages,name,true)}
+    toast('Sorry, saving failed: '+(e.message||e),6000);return;
+  }
   busy(false);
 }
 async function printPdf(pgs){
@@ -1117,7 +1142,7 @@ addEventListener('keydown',e=>{
   const typing=/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)||e.target.isContentEditable;
   const mod=e.ctrlKey||e.metaKey,k=e.key.toLowerCase();
   if(mod&&k==='o'){e.preventDefault();$('#fOpen').click()}
-  else if(mod&&k==='s'){e.preventDefault();savePdf()}
+  else if(mod&&k==='s'){e.preventDefault();e.shiftKey?savePdf(null,null,true):savePdf()}
   else if(mod&&k==='p'){e.preventDefault();printPdf()}
   else if(mod&&k==='f'&&S.pages.length){e.preventDefault();$('#q').focus();$('#q').select()}
   else if(!typing&&mod&&k==='z'){e.preventDefault();e.shiftKey?redo():undo()}
@@ -1185,7 +1210,7 @@ $$('.menu').forEach(m=>{const t=m.querySelector('.mt');
   t.onclick=e=>{e.stopPropagation();const was=m.classList.contains('open');closeMenus();if(!was){m.classList.add('open');menuOpen=true}};
   t.onmouseenter=()=>{if(menuOpen){$$('.menu.open').forEach(x=>x.classList.remove('open'));m.classList.add('open')}}});
 document.addEventListener('click',closeMenus);
-const ACTS={close:()=>closeDoc(),find:()=>{$('#q').focus();$('#q').select()},fit:()=>fitWidth(),actual:()=>setScale(1,false),
+const ACTS={close:()=>closeDoc(),saveas:()=>savePdf(null,null,true),find:()=>{$('#q').focus();$('#q').select()},fit:()=>fitWidth(),actual:()=>setScale(1,false),
   help:()=>$('#helpDlg').showModal(),privacy:()=>toast('Your files never leave this device. Nothing is uploaded - all editing happens inside your browser.',6000)};
 $$('.mi button').forEach(b=>b.addEventListener('click',e=>{
   e.stopPropagation();closeMenus();if(b.classList.contains('dis'))return;
@@ -1296,9 +1321,9 @@ function thumbContext(e,p,i){
   showCtx(e.clientX,e.clientY);
 }
 /* ---- document tabs: each open file keeps its own pages, edits, undo history and scroll position ---- */
-const TABKEYS=['pages','hist','fut','form','name','dirty','sel','lastSel','cur','query','matches','mi','total'];
+const TABKEYS=['pages','hist','fut','form','name','dirty','sel','lastSel','cur','query','matches','mi','total','handle'];
 S.tabs=[];S.tab=null;
-const blankState=()=>({pages:[],hist:[],fut:[],form:{},name:'document',dirty:false,sel:new Set(),lastSel:null,cur:0,query:'',matches:[],mi:-1,total:0,scroll:0,q:''});
+const blankState=()=>({pages:[],hist:[],fut:[],form:{},name:'document',dirty:false,sel:new Set(),lastSel:null,cur:0,query:'',matches:[],mi:-1,total:0,handle:null,scroll:0,q:''});
 function commitTyping(){const a=document.activeElement;if(a&&a!==document.body)a.blur()}
 function stash(){const t=S.tabs.find(t=>t.id===S.tab);if(!t)return;TABKEYS.forEach(k=>t[k]=S[k]);t.scroll=$('#view').scrollTop;t.q=$('#q').value}
 function load(id){
