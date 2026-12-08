@@ -210,7 +210,24 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
   .hide-sm{display:none!important}
   #empty .card{padding:30px 22px}
 }
-@media print{body{display:none}}
+#prDlg{max-width:min(900px,96vw);width:900px}
+.prwrap{display:flex;gap:18px;flex-wrap:wrap}
+.propts{flex:1 1 280px;display:flex;flex-direction:column;gap:8px}
+.propts label.f{display:grid;grid-template-columns:96px 1fr;align-items:center;gap:8px}
+.propts select,.propts input[type=text],.propts input[type=number]{font:inherit;padding:5px 7px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--text);min-width:0}
+.propts [hidden]{display:none!important}
+.prview{flex:1 1 320px;display:flex;flex-direction:column;align-items:center;gap:8px;background:var(--view);border-radius:8px;padding:12px}
+#prSheet{height:min(52vh,440px);width:100%;display:flex;align-items:center;justify-content:center}
+#prSheet canvas{max-width:100%;max-height:100%;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.35)}
+#prErr{color:var(--danger);font-size:12px;min-height:16px}
+#printRoot{display:none}
+@media print{
+  html,body{height:auto!important;overflow:visible!important;margin:0!important;padding:0!important;background:#fff!important}
+  body>*:not(#printRoot){display:none!important}
+  #printRoot{display:block!important}
+  #printRoot img{display:block;break-after:page}
+  #printRoot img:last-child{break-after:auto}
+}
 </style>
 </head>
 <body data-tool="select">
@@ -391,6 +408,40 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 <input type="file" id="fImg" accept="image/*" hidden>
 <div id="toast"></div>
 <div id="busy"><div id="busyMsg">Working&hellip;</div></div>
+
+<dialog id="prDlg"><div class="dlg">
+  <h2>Print</h2>
+  <div class="prwrap">
+    <div class="propts">
+      <div id="prDeskOpts" class="propts" style="flex:none">
+        <label class="f">Printer <select id="prPrinter"></select></label>
+        <label class="f">Copies <input type="number" id="prCopies" min="1" max="99" value="1"></label>
+        <label class="f">Two-sided <select id="prDuplex"><option value="simplex">Off</option><option value="longEdge">Flip on long edge</option><option value="shortEdge">Flip on short edge</option></select></label>
+        <label><input type="checkbox" id="prCollate" checked> Collate copies</label>
+      </div>
+      <label class="f">Pages <select id="prWhich"><option value="all">All pages</option><option value="current">Current page</option><option value="selected">Selected pages</option><option value="range">Page range</option></select></label>
+      <label class="f" id="prRangeRow" hidden>Range <input type="text" id="prRange" placeholder="e.g. 1-3, 5"></label>
+      <label class="f">Paper <select id="prPaper"><option>A4</option><option>Letter</option><option>Legal</option><option>A3</option><option>A5</option></select></label>
+      <label class="f">Orientation <select id="prOrient"><option value="auto">Auto</option><option value="portrait">Portrait</option><option value="landscape">Landscape</option></select></label>
+      <label class="f">Size <select id="prSizing"><option value="fit">Fit to page</option><option value="actual">Actual size</option><option value="custom">Custom scale</option></select></label>
+      <label class="f" id="prScaleRow" hidden>Scale % <input type="number" id="prScale" min="10" max="400" value="100"></label>
+      <label class="f">Colour <select id="prColor"><option value="color">Colour</option><option value="gray">Black and white</option></select></label>
+      <div id="prWebNote" style="color:var(--muted);font-size:12px">Printer, copies and two-sided are chosen in your browser's print window, which opens next.</div>
+      <div id="prErr"></div>
+    </div>
+    <div class="prview">
+      <div id="prSheet"></div>
+      <div class="row" style="margin:0;align-items:center"><button class="bd" id="prPrev" aria-label="Previous sheet">‹</button><span id="prPos"></span><button class="bd" id="prNext" aria-label="Next sheet">›</button></div>
+    </div>
+  </div>
+  <div class="row" style="justify-content:flex-end;margin-top:16px">
+    <button class="bd" id="prSystem" style="margin-right:auto" title="Open the Windows print window for printer-specific options">Windows print window…</button>
+    <button class="bd" id="prCancel">Cancel</button>
+    <button class="primary" id="prGo">Print</button>
+  </div>
+</div></dialog>
+<div id="printRoot"></div>
+<style id="printPageCss"></style>
 
 <dialog id="sigDlg">
   <div class="dlg">
@@ -1048,17 +1099,6 @@ async function savePdf(pages,name,saveAs){
   }
   busy(false);
 }
-async function printPdf(pgs){
-  if(!S.pages.length)return;commitTyping();busy(true,'Preparing…');
-  try{
-    const bytes=await buildPdf(pgs||S.pages),url=URL.createObjectURL(new Blob([bytes],{type:'application/pdf'}));
-    const f=document.createElement('iframe');f.style.cssText='position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0';f.src=url;
-    f.onload=()=>{setTimeout(()=>{try{f.contentWindow.focus();f.contentWindow.print()}catch(e){window.open(url)}},300)};
-    document.body.appendChild(f);setTimeout(()=>{f.remove();URL.revokeObjectURL(url)},120000);
-  }catch(e){toast('Could not print: '+e.message,5000)}
-  busy(false);
-}
-
 /* ============================================================ signature dialog */
 const sigDlg=$('#sigDlg'),sigCv=$('#sigCv'),sctx=sigCv.getContext('2d');
 let sigMode='draw',drawn=false,upImg=null;
@@ -1371,6 +1411,137 @@ syncPanes();
 setTool('select');updateUI();syncZoom();
 
 window.__S=S; // for debugging
+/* Print preview. Settings are remembered for as long as the app stays open.
+   In the Windows app (window.desktop) the printer, copies and two-sided options are set here;
+   in a browser those belong to the browser's own print window. */
+const PAPERS={A4:[210,297],Letter:[215.9,279.4],Legal:[215.9,355.6],A3:[297,420],A5:[148,210]};
+const printPrefs={printer:'',copies:1,duplex:'simplex',collate:true,paper:String(Intl.DateTimeFormat().resolvedOptions().timeZone).startsWith('America')?'Letter':'A4',orient:'auto',sizing:'fit',scale:100,color:'color'};
+const desk=window.desktop||null;
+let PJ=null; /* the open print job */
+const pEl=id=>document.getElementById(id);
+
+function parseRange(text,max){
+  const out=[];
+  for(const part of text.split(',').map(s=>s.trim()).filter(Boolean)){
+    const m=part.match(/^(\d+)\s*(?:-\s*(\d+))?$/);if(!m)return null;
+    const a=+m[1],b=m[2]?+m[2]:a;if(a<1||b<a||b>max)return null;
+    for(let i=a;i<=b;i++)out.push(i-1);
+  }
+  return out.length?out:null;
+}
+function jobPages(){
+  const w=pEl('prWhich').value,n=PJ.doc.numPages;
+  if(w==='current')return[Math.min(PJ.current,n-1)];
+  if(w==='selected')return PJ.selected;
+  if(w==='range')return parseRange(pEl('prRange').value,n);
+  return[...Array(n).keys()];
+}
+/* one sheet of paper as a canvas, exactly as it will print */
+async function drawSheet(index,dpi){
+  const o=printPrefs,pg=await PJ.doc.getPage(index+1),v=pg.getViewport({scale:1});
+  const wide=o.orient==='landscape'||(o.orient==='auto'&&v.width>v.height);
+  let[mw,mh]=PAPERS[o.paper];if(wide)[mw,mh]=[mh,mw];
+  const px=mm=>mm/25.4*dpi,W=Math.round(px(mw)),H=Math.round(px(mh)),margin=px(5);
+  const actual=dpi/72;
+  const k=o.sizing==='fit'?Math.min((W-2*margin)/v.width,(H-2*margin)/v.height):o.sizing==='custom'?actual*o.scale/100:actual;
+  const vp=pg.getViewport({scale:Math.min(k,actual*4)});
+  const page=document.createElement('canvas');page.width=Math.max(1,Math.round(vp.width));page.height=Math.max(1,Math.round(vp.height));
+  await pg.render({canvasContext:page.getContext('2d'),viewport:vp,intent:'print'}).promise;
+  const sheet=document.createElement('canvas');sheet.width=W;sheet.height=H;
+  const c=sheet.getContext('2d');c.fillStyle='#fff';c.fillRect(0,0,W,H);
+  const dw=v.width*k,dh=v.height*k;
+  if(o.color==='gray')c.filter='grayscale(1)';
+  c.drawImage(page,(W-dw)/2,(H-dh)/2,dw,dh);
+  return{sheet,wide};
+}
+async function showPreview(){
+  if(!PJ)return;
+  const run=++PJ.run,list=jobPages(),bad=!list||!list.length;
+  pEl('prGo').disabled=bad;if(desk)pEl('prSystem').disabled=bad;
+  pEl('prErr').textContent=bad?'Enter page numbers between 1 and '+PJ.doc.numPages+', for example 1-3, 5':'';
+  if(bad){pEl('prSheet').replaceChildren();pEl('prPos').textContent='—';return}
+  PJ.at=Math.max(0,Math.min(PJ.at,list.length-1));
+  const{sheet}=await drawSheet(list[PJ.at],80);
+  if(!PJ||run!==PJ.run)return;
+  pEl('prSheet').replaceChildren(sheet);
+  pEl('prPos').textContent='Sheet '+(PJ.at+1)+' of '+list.length+'  (page '+(list[PJ.at]+1)+')';
+  pEl('prPrev').disabled=PJ.at===0;pEl('prNext').disabled=PJ.at>=list.length-1;
+}
+function readPrefs(){
+  const o=printPrefs;
+  o.paper=pEl('prPaper').value;o.orient=pEl('prOrient').value;o.sizing=pEl('prSizing').value;
+  o.scale=Math.max(10,Math.min(400,+pEl('prScale').value||100));o.color=pEl('prColor').value;
+  if(desk){o.printer=pEl('prPrinter').value;o.copies=Math.max(1,Math.min(99,Math.round(+pEl('prCopies').value)||1));o.duplex=pEl('prDuplex').value;o.collate=pEl('prCollate').checked}
+  pEl('prScaleRow').hidden=o.sizing!=='custom';pEl('prRangeRow').hidden=pEl('prWhich').value!=='range';
+}
+function writePrefs(){
+  const o=printPrefs;
+  pEl('prPaper').value=o.paper;pEl('prOrient').value=o.orient;pEl('prSizing').value=o.sizing;pEl('prScale').value=o.scale;pEl('prColor').value=o.color;
+  pEl('prCopies').value=o.copies;pEl('prDuplex').value=o.duplex;pEl('prCollate').checked=o.collate;
+}
+async function loadPrinters(){
+  const sel=pEl('prPrinter');let list=[];
+  try{list=await desk.printers()}catch(e){console.warn('printers',e)}
+  sel.replaceChildren(new Option('Windows default printer',''),...list.map(p=>new Option(p.displayName||p.name,p.name)));
+  sel.value=list.some(p=>p.name===printPrefs.printer)?printPrefs.printer:'';
+}
+async function printPdf(pgs){
+  const dlg=pEl('prDlg');
+  if(!S.pages.length||dlg.open)return;commitTyping();busy(true,'Preparing preview…');
+  try{
+    const selected=(pgs||[]).map(p=>S.pages.indexOf(p)).filter(i=>i>=0).sort((a,b)=>a-b);
+    const bytes=await buildPdf(S.pages),task=pdfjsLib.getDocument({data:bytes});
+    PJ={task,doc:await task.promise,selected,current:S.cur||0,at:0,run:0};
+    writePrefs();
+    pEl('prWhich').querySelector('[value=selected]').disabled=!selected.length;
+    pEl('prWhich').value=selected.length?'selected':'all';pEl('prRange').value='';
+    pEl('prDeskOpts').hidden=!desk;pEl('prSystem').hidden=!desk;pEl('prWebNote').hidden=!!desk;
+    pEl('prGo').textContent=desk?'Print':'Print…';
+    if(desk)await loadPrinters();
+    readPrefs();busy(false);dlg.showModal();await showPreview();
+  }catch(e){console.error(e);busy(false);toast('Could not print: '+(e.message||e),5000)}
+}
+async function runPrint(useSystemDialog){
+  readPrefs();const list=jobPages();if(!list||!list.length)return;
+  const dlg=pEl('prDlg'),root=pEl('printRoot'),css=pEl('printPageCss'),urls=[];
+  const[mw,mh]=PAPERS[printPrefs.paper],dpi=list.length>20?200:300;
+  pEl('prGo').disabled=true;busy(true,'Preparing pages…');
+  const clear=()=>{root.replaceChildren();css.textContent='';urls.forEach(u=>URL.revokeObjectURL(u))};
+  try{
+    root.replaceChildren();
+    for(let i=0;i<list.length;i++){
+      pEl('busyMsg').textContent='Preparing page '+(i+1)+' of '+list.length+'…';
+      let{sheet,wide}=await drawSheet(list[i],dpi);
+      if(wide){ /* paper always feeds upright: turn landscape sheets to match */
+        const t=document.createElement('canvas');t.width=sheet.height;t.height=sheet.width;
+        const c=t.getContext('2d');c.translate(t.width,0);c.rotate(Math.PI/2);c.drawImage(sheet,0,0);sheet=t;
+      }
+      const url=URL.createObjectURL(await new Promise(r=>sheet.toBlob(r,'image/jpeg',0.92)));urls.push(url);
+      const img=new Image();img.src=url;await img.decode();root.appendChild(img);
+    }
+    css.textContent='@page{size:'+mw+'mm '+mh+'mm;margin:0}@media print{#printRoot img{width:'+mw+'mm;height:'+(mh-0.5)+'mm}}';
+    dlg.close();busy(false);
+    if(desk){
+      const o=printPrefs;
+      const res=await desk.print({silent:!useSystemDialog,deviceName:o.printer,copies:o.copies,collate:o.collate,duplexMode:o.duplex,
+        color:o.color==='color',pageSize:{width:Math.round(mw*1000),height:Math.round(mh*1000)}});
+      if(res.ok)toast('Sent to the printer');
+      else if(!/cancel/i.test(res.reason||''))toast('Printing failed: '+(res.reason||'unknown error'),6000);
+      clear();
+    }else{
+      addEventListener('afterprint',clear,{once:true});
+      window.print();
+    }
+  }catch(e){console.error(e);busy(false);clear();toast('Could not print: '+(e.message||e),6000)}
+}
+{
+  const dlg=pEl('prDlg');
+  dlg.querySelectorAll('select,input').forEach(el=>el.addEventListener('input',()=>{readPrefs();if(el.id==='prWhich'||el.id==='prRange')PJ&&(PJ.at=0);showPreview()}));
+  pEl('prPrev').onclick=()=>{PJ.at--;showPreview()};pEl('prNext').onclick=()=>{PJ.at++;showPreview()};
+  pEl('prCancel').onclick=()=>dlg.close();
+  pEl('prGo').onclick=()=>runPrint(false);pEl('prSystem').onclick=()=>runPrint(true);
+  dlg.addEventListener('close',()=>{readPrefs()});
+}
 </script>
 </body>
 </html>
