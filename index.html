@@ -740,7 +740,7 @@ function mkTextEl(el,a){
   const x=document.createElement('div');x.className='del';x.textContent='×';x.title='Delete';
   d.append(g,t,x);
   let snap=null,before='';
-  t.addEventListener('focus',()=>{snap=snapshot();before=a.text;selectAnn(d,a,p)});
+  t.addEventListener('focus',()=>{snap=snapshot();before=a.text;selectAnn(d,a,p);showTextControls(a)});
   t.addEventListener('input',()=>{a.text=t.innerText.replace(/\n$/,'')});
   t.addEventListener('blur',()=>{
     const pp=S.pages.find(q=>q.id===p.id);
@@ -859,10 +859,8 @@ function placePending(el,pt){
 }
 
 /* text-selection based marks (highlight / underline / strike) */
-document.addEventListener('pointerup',e=>{
-  if(!['hl','ul','st'].includes(S.tool)||!e.target.closest||!e.target.closest('#view'))return;
-  setTimeout(()=>{
-    const sel=getSelection();if(!sel||sel.isCollapsed||!sel.rangeCount)return;
+function markSelection(kind){
+    const sel=getSelection();if(!sel||sel.isCollapsed||!sel.rangeCount||!$('#view').contains(sel.getRangeAt(0).commonAncestorContainer))return false;
     const rects=[...sel.getRangeAt(0).getClientRects()].filter(r=>r.width>1&&r.height>1);
     const seen=new Set(),byPage=new Map();
     for(const r of rects){
@@ -875,14 +873,50 @@ document.addEventListener('pointerup',e=>{
       if(h>pe._p.h*.2)continue;
       (byPage.get(pe._p.id)||byPage.set(pe._p.id,[]).get(pe._p.id)).push([x,y,w,h]);
     }
-    if(!byPage.size)return;
-    mutate(()=>{for(const[id,rs]of byPage){const p=S.pages.find(q=>q.id===id);p.annots.push({id:nextId('a'),t:'mark',kind:S.tool,rects:rs,color:S.colors[S.tool]})}});
+    if(!byPage.size)return false;
+    mutate(()=>{for(const[id,rs]of byPage){const p=S.pages.find(q=>q.id===id);p.annots.push({id:nextId('a'),t:'mark',kind,rects:rs,color:S.colors[kind]})}});
     sel.removeAllRanges();
-  },10);
+  return true;
+}
+document.addEventListener('pointerup',e=>{
+  if(!['hl','ul','st'].includes(S.tool)||!e.target.closest||!e.target.closest('#view'))return;
+  setTimeout(()=>markSelection(S.tool),10);
 });
+/* pressing a markup button or menu must not throw away the text you just selected */
+document.addEventListener('mousedown',e=>{if(e.target.closest&&e.target.closest('button[data-tool=hl],button[data-tool=ul],button[data-tool=st],.menu'))e.preventDefault()});
+
+/* ---- size / font / bold / colour change the text box you are working on ---- */
+let textSel=null,styleKey='';
+const textTarget=()=>{if(!textSel)return null;for(const p of S.pages){const q=p.annots.find(x=>x.id===textSel.a.id);if(q)return q}return textSel.a._new&&textSel.a.text.trim()?textSel.a:null};
+function showTextControls(a){
+  textSel={a};styleKey='';
+  $('#oFont').style.display='';$('#oColor').style.display='';
+  $('#fsize').value=Math.round(a.size*10)/10;$('#font').value=a.font;$('#bold').checked=!!a.bold;$('#color').value=a.color;
+}
+function dropTextSel(){
+  if(!textSel)return;textSel=null;styleKey='';
+  $('#fsize').value=S.fsize;$('#font').value=S.font;$('#bold').checked=S.bold;
+  const t=S.tool;
+  $('#oFont').style.display=(t==='text'||t==='date'||t==='edittext')?'':'none';
+  $('#oColor').style.display=['hl','ul','st','areahl','draw','rect','ellipse','line','text','date'].includes(t)?'':'none';
+  const k=t==='date'?'text':t;if(S.colors[k]!==undefined)$('#color').value=S.colors[k];
+}
+function styleText(key,val){
+  const a=textTarget();if(!a)return false;
+  if(a[key]===val)return true;
+  if(!a._new&&styleKey!==a.id+key){pushHist(snapshot());styleKey=a.id+key}
+  if(key==='size')a.y+=(a.size-val)*.95; /* keep the line sitting where it was */
+  a[key]=val;
+  const d=document.querySelector('.tbox[data-id="'+a.id+'"]');
+  if(d){place(d,a);d.style.fontSize='calc(var(--s)*'+a.size+'px)';d.style.color=a.color;d.style.fontFamily=FONTCSS[a.font]||FONTCSS.Helvetica;d.style.fontWeight=a.bold?'700':'400';d.classList.add('sel')}
+  return true;
+}
+$('#view').addEventListener('pointerdown',e=>{if(!e.target.closest('.tbox'))dropTextSel()},true);
 
 /* ============================================================ tool UI */
 function setTool(t){
+  if(['hl','ul','st'].includes(t)&&markSelection(t))return; /* text already selected: mark it now */
+  dropTextSel();
   if(t==='sign'){if(!S.pages.length)return toast('Open a PDF first');openSig();return}
   if(t==='image'){if(!S.pages.length)return toast('Open a PDF first');$('#fImg').click();return}
   if(t!=='text')S.prefill=null;
@@ -896,11 +930,11 @@ function setTool(t){
   getSelection().removeAllRanges();
 }
 $$('.tb2[data-tool],.ib[data-tool]').forEach(b=>b.addEventListener('click',()=>setTool(b.dataset.tool)));
-$('#color').oninput=e=>{const k=S.tool==='date'?'text':S.tool;if(S.colors[k]!==undefined)S.colors[k]=e.target.value};
+$('#color').oninput=e=>{if(styleText('color',e.target.value))return;const k=S.tool==='date'?'text':S.tool;if(S.colors[k]!==undefined)S.colors[k]=e.target.value};
 $('#sw').oninput=e=>S.sw=+e.target.value||2;
-$('#fsize').oninput=e=>S.fsize=+e.target.value||14;
-$('#font').onchange=e=>S.font=e.target.value;
-$('#bold').onchange=e=>S.bold=e.target.checked;
+$('#fsize').oninput=e=>{const v=+e.target.value;if(textTarget()){if(v>=4&&v<=400)styleText('size',v)}else S.fsize=v||14};
+$('#font').onchange=e=>{if(!styleText('font',e.target.value))S.font=e.target.value};
+$('#bold').onchange=e=>{if(!styleText('bold',e.target.checked))S.bold=e.target.checked};
 
 /* ============================================================ thumbnails & page ops */
 let thObs;
