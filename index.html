@@ -221,6 +221,12 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 #prSheet canvas{max-width:100%;max-height:100%;background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.35)}
 #prErr{color:var(--danger);font-size:12px;min-height:16px}
 #printRoot{display:none}
+.tbox .txt{pointer-events:none}
+.tbox.editing .txt{pointer-events:auto}
+.tbox{cursor:move}.tbox.editing{cursor:text}
+.selov{position:absolute;pointer-events:none;outline:1.5px dashed var(--accent);background:rgba(20,115,230,.07)}
+.marq{position:absolute;pointer-events:none;border:1px solid var(--accent);background:rgba(20,115,230,.14);z-index:9}
+body.dragging,body.dragging *{user-select:none!important}
 @media print{
   html,body{height:auto!important;overflow:visible!important;margin:0!important;padding:0!important;background:#fff!important}
   body>*:not(#printRoot){display:none!important}
@@ -246,6 +252,11 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
     <div class="menu"><button class="mt">Edit</button><div class="mi">
       <button data-click="#bUndo" data-i="undo" data-need>Undo<kbd>Ctrl+Z</kbd></button>
       <button data-click="#bRedo" data-i="redo" data-need>Redo<kbd>Ctrl+Y</kbd></button>
+      <hr>
+      <button data-act="cut" data-need>Cut object<kbd>Ctrl+X</kbd></button>
+      <button data-act="copy" data-need>Copy object<kbd>Ctrl+C</kbd></button>
+      <button data-act="paste" data-need>Paste<kbd>Ctrl+V</kbd></button>
+      <button data-act="dup" data-need>Duplicate<kbd>Ctrl+D</kbd></button>
       <hr>
       <button data-act="find" data-i="search" data-need>Find…<kbd>Ctrl+F</kbd></button>
       <hr>
@@ -695,6 +706,196 @@ function formSet(key,val){
   S.form[key]=val;
 }
 
+/* ============================================================ objects: select / move / copy / paste */
+/* Objects: click to select, drag to move, double-click text to edit, marquee select, copy / cut / paste / duplicate. */
+const OSEL=new Set();          /* ids of the selected annotations */
+let CLIP=null;                 /* what Copy took: {items:[annotation copies], text, from:pageId, pasted:{pageId:count}} */
+let lastPageId=null;           /* page the user last clicked on: where Paste lands */
+const pageEls=()=>$$('#pages .page');
+const pageElOf=id=>pageEls().find(x=>x._p.id===id);
+function findAnn(id){for(const p of S.pages){const a=p.annots.find(q=>q.id===id);if(a)return{a,p}}return null}
+const selList=()=>[...OSEL].map(findAnn).filter(Boolean);
+
+/* ---- geometry ---- */
+function bboxBase(el,a){
+  if(a.t==='rect'||a.t==='ellipse'||a.t==='img')return[a.x,a.y,a.w,a.h];
+  if(a.t==='line')return[Math.min(a.x1,a.x2),Math.min(a.y1,a.y2),Math.abs(a.x2-a.x1),Math.abs(a.y2-a.y1)];
+  if(a.t==='ink'){const xs=a.pts.map(q=>q[0]),ys=a.pts.map(q=>q[1]),x=Math.min(...xs),y=Math.min(...ys);return[x,y,Math.max(...xs)-x,Math.max(...ys)-y]}
+  if(a.t==='mark'){const x=Math.min(...a.rects.map(r=>r[0])),y=Math.min(...a.rects.map(r=>r[1]));return[x,y,Math.max(...a.rects.map(r=>r[0]+r[2]))-x,Math.max(...a.rects.map(r=>r[1]+r[3]))-y]}
+  if(a.t==='text'){
+    const d=el._al.querySelector('.tbox[data-id="'+a.id+'"]');if(!d)return null;
+    const r=d.getBoundingClientRect(),c=[[r.left,r.top],[r.right,r.top],[r.left,r.bottom],[r.right,r.bottom]].map(q=>toBase(el._svg,q[0],q[1]));
+    const x=Math.min(...c.map(q=>q[0])),y=Math.min(...c.map(q=>q[1]));return[x,y,Math.max(...c.map(q=>q[0]))-x,Math.max(...c.map(q=>q[1]))-y];
+  }
+  return null;
+}
+function shiftAnn(a,dx,dy){
+  if(a.t==='line'){a.x1+=dx;a.x2+=dx;a.y1+=dy;a.y2+=dy}
+  else if(a.t==='ink')a.pts=a.pts.map(q=>[q[0]+dx,q[1]+dy]);
+  else if(a.t==='mark')a.rects=a.rects.map(r=>[r[0]+dx,r[1]+dy,r[2],r[3]]);
+  else{a.x+=dx;a.y+=dy}
+}
+
+/* ---- selection + its outline ---- */
+function markSelected(el){
+  el._al.querySelectorAll('.selov').forEach(x=>x.remove());
+  el._al.querySelectorAll('.abox').forEach(d=>d.classList.toggle('sel',OSEL.has(d.dataset.id)));
+  for(const a of el._p.annots){
+    if(!OSEL.has(a.id)||a.t==='text'||a.t==='img')continue;
+    const b=bboxBase(el,a);if(!b)continue;
+    const d=document.createElement('div');d.className='selov';
+    d.style.cssText=`left:calc(var(--s)*${b[0]-3}px);top:calc(var(--s)*${b[1]-3}px);width:calc(var(--s)*${b[2]+6}px);height:calc(var(--s)*${b[3]+6}px)`;
+    el._al.appendChild(d);
+  }
+}
+function setSel(ids){
+  OSEL.clear();ids.forEach(i=>OSEL.add(i));
+  const one=ids.length===1?findAnn(ids[0]):null;S.selAnn=one?{pid:one.p.id,aid:one.a.id}:null;
+  pageEls().forEach(markSelected);
+  syncTextControls();
+}
+function syncTextControls(){const t=selList().find(x=>x.a.t==='text');t?showTextControls(t.a):dropTextSel()}
+function toggleObj(id){const ids=new Set(OSEL);ids.has(id)?ids.delete(id):ids.add(id);setSel([...ids])}
+
+/* ---- press on an object: select, then drag to move the whole selection ---- */
+let lastPress={id:'',t:0,x:0,y:0};
+function pressObj(e,el,a){
+  if(e.button>0)return;
+  const now=Date.now(),twice=lastPress.id===a.id&&now-lastPress.t<450&&Math.hypot(e.clientX-lastPress.x,e.clientY-lastPress.y)<6;
+  lastPress={id:a.id,t:now,x:e.clientX,y:e.clientY};
+  if(typingNow())document.activeElement.blur();
+  getSelection().removeAllRanges();
+  if(e.shiftKey){e.preventDefault();toggleObj(a.id);return}
+  if(!OSEL.has(a.id))setSel([a.id]);else syncTextControls();
+  const d=a.t==='text'&&el._al.querySelector('.tbox[data-id="'+a.id+'"]');
+  startMove(e,el,twice&&d?()=>{lastPress.id='';editBox(d,e)}:null);
+}
+function startMove(e,el,onClick){
+  e.preventDefault();document.body.classList.add('dragging');
+  const items=selList().map(x=>({a:x.a,p:x.p,orig:JSON.parse(JSON.stringify(x.a))}));if(!items.length)return;
+  const snap=snapshot(),svg=el._svg,st=toBase(svg,e.clientX,e.clientY),sx=e.clientX,sy=e.clientY;let moved=false;
+  const mv=ev=>{
+    if(!moved&&Math.hypot(ev.clientX-sx,ev.clientY-sy)<4)return;moved=true;
+    const q=toBase(svg,ev.clientX,ev.clientY),dx=q[0]-st[0],dy=q[1]-st[1],redraw=new Set();
+    for(const it of items){
+      Object.keys(it.orig).forEach(k=>{it.a[k]=JSON.parse(JSON.stringify(it.orig[k]))});shiftAnn(it.a,dx,dy);
+      const pe=pageElOf(it.p.id),d=pe&&pe._al.querySelector('.abox[data-id="'+it.a.id+'"]');
+      if(d)place(d,it.a);else redraw.add(pe);
+    }
+    redraw.forEach(pe=>pe&&drawAnn(pe));
+  };
+  const up=()=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);document.body.classList.remove('dragging');if(moved){pushHist(snap);pageEls().forEach(markSelected)}else if(onClick)onClick()};
+  addEventListener('pointermove',mv);addEventListener('pointerup',up);
+}
+
+/* ---- double-click a text box to edit it ---- */
+function editBox(d,e){
+  const t=d.querySelector('.txt');if(!t)return;
+  d.classList.add('editing');t.focus();
+  const sel=getSelection();let r=null;
+  try{r=e&&document.caretRangeFromPoint&&document.caretRangeFromPoint(e.clientX,e.clientY)}catch(_){}
+  if(r&&t.contains(r.startContainer)){sel.removeAllRanges();sel.addRange(r)}
+  else{const g=document.createRange();g.selectNodeContents(t);sel.removeAllRanges();sel.addRange(g)}
+}
+
+/* ---- press on a page with the Select tool: pick a shape, or drag a selection box ---- */
+$('#view').addEventListener('pointerdown',e=>{
+  if(S.tool!=='select'||e.button>0||!S.pages.length)return;
+  const tg=e.target;if(!tg.closest||tg.closest('input,select,textarea,button,.abox'))return;
+  const pe=tg.closest('.page');
+  if(pe)lastPageId=pe._p.id;
+  if(!pe){if(!e.shiftKey)setSel([]);return}
+  const p=pe._p,pt=toBase(pe._svg,e.clientX,e.clientY),id=hitTest(p,pt),a=id&&p.annots.find(q=>q.id===id);
+  const onText=tg.tagName==='SPAN';
+  if(a&&!(onText&&(a.t==='mark'||(a.t==='rect'&&a.fill)))){pressObj(e,pe,a);return}
+  if(onText)return; /* real text under the pointer: let the browser select it */
+  if(e.pointerType==='touch')return;
+  startMarquee(e,pe);
+},true);
+function startMarquee(e,pe){
+  e.preventDefault();if(typingNow())document.activeElement.blur();getSelection().removeAllRanges();document.body.classList.add('dragging');
+  const svg=pe._svg,p=pe._p,st=toBase(svg,e.clientX,e.clientY),sx=e.clientX,sy=e.clientY,keep=e.shiftKey?[...OSEL]:[];
+  let box=null,moved=false;
+  const mv=ev=>{
+    if(!moved&&Math.hypot(ev.clientX-sx,ev.clientY-sy)<4)return;moved=true;
+    const q=toBase(svg,ev.clientX,ev.clientY),x=Math.min(st[0],q[0]),y=Math.min(st[1],q[1]),w=Math.abs(q[0]-st[0]),h=Math.abs(q[1]-st[1]);
+    if(!box){box=document.createElement('div');box.className='marq';pe._al.appendChild(box)}
+    box.style.cssText=`left:calc(var(--s)*${x}px);top:calc(var(--s)*${y}px);width:calc(var(--s)*${w}px);height:calc(var(--s)*${h}px)`;
+    const ids=new Set(keep);
+    for(const a of p.annots){const b=bboxBase(pe,a);if(b&&b[0]<=x+w&&b[0]+b[2]>=x&&b[1]<=y+h&&b[1]+b[3]>=y)ids.add(a.id)}
+    setSel([...ids]);
+  };
+  const up=()=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);document.body.classList.remove('dragging');if(box)box.remove();if(!moved&&!e.shiftKey)setSel([])};
+  addEventListener('pointermove',mv);addEventListener('pointerup',up);
+}
+
+/* ---- delete, nudge ---- */
+function deleteSel(){
+  const items=selList();if(!items.length)return false;
+  const ids=new Set(items.map(x=>x.a.id));
+  mutate(()=>{for(const p of S.pages)p.annots=p.annots.filter(a=>!ids.has(a.id))});
+  OSEL.clear();S.selAnn=null;dropTextSel();return true;
+}
+let nudgeAt=0;
+function nudge(dx,dy){
+  const items=selList();if(!items.length)return false;
+  const snap=snapshot();
+  items.forEach(x=>shiftAnn(x.a,dx,dy));
+  const now=Date.now();if(now-nudgeAt>900)pushHist(snap);nudgeAt=now;
+  refreshAll();return true;
+}
+
+/* ---- copy / cut / paste / duplicate ---- */
+const cloneAnn=a=>{const c=JSON.parse(JSON.stringify(a));delete c._new;return c};
+function copySel(){
+  const items=selList();if(!items.length)return false;
+  items.sort((x,y)=>S.pages.indexOf(x.p)-S.pages.indexOf(y.p));
+  CLIP={items:items.map(x=>cloneAnn(x.a)),text:items.filter(x=>x.a.t==='text').map(x=>x.a.text).join('\n'),from:items[0].p.id,pasted:{}};
+  toast(items.length>1?items.length+' objects copied':'Copied',1200);
+  return true;
+}
+function pasteTarget(){
+  return S.pages.find(p=>p.id===lastPageId)||S.pages[Math.max(0,Math.min(S.pages.length-1,S.cur||0))];
+}
+function addToPage(p,anns){
+  const ids=[];
+  mutate(()=>{for(const a of anns){a.id=nextId('a');p.annots.push(a);ids.push(a.id)}});
+  setSel(ids);
+}
+function pasteObjs(){
+  if(!CLIP||!S.pages.length)return false;
+  const p=pasteTarget();if(!p)return false;
+  const n=(CLIP.pasted[p.id]||0)+1;CLIP.pasted[p.id]=n;
+  const off=p.id===CLIP.from?12*n:12*(n-1);
+  const anns=CLIP.items.map(cloneAnn);anns.forEach(a=>shiftAnn(a,off,off));
+  addToPage(p,anns);
+  const pe=pageElOf(p.id);if(pe)pe.scrollIntoView({block:'nearest'});
+  return true;
+}
+function pasteText(txt){
+  const p=pasteTarget();if(!p)return false;
+  addToPage(p,[{t:'text',x:p.w*.2,y:p.h*.3,text:txt.replace(/\r\n/g,'\n').replace(/\n+$/,''),size:S.fsize,font:S.font,bold:S.bold,color:S.colors.text}]);
+  return true;
+}
+function duplicateSel(){if(!copySel())return false;CLIP.from=selList()[0].p.id;return pasteObjs()}
+function cutSel(){return copySel()&&deleteSel()}
+const typingNow=()=>{const a=document.activeElement;return a&&(/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)||a.isContentEditable)};
+const hasTextSel=()=>{const s=getSelection();return s&&!s.isCollapsed};
+document.addEventListener('copy',e=>{
+  if(typingNow()||hasTextSel()||!OSEL.size)return;
+  if(copySel()){e.preventDefault();e.clipboardData.setData('text/plain',CLIP.text)}
+});
+document.addEventListener('cut',e=>{
+  if(typingNow()||hasTextSel()||!OSEL.size)return;
+  if(cutSel()){e.preventDefault();e.clipboardData.setData('text/plain',CLIP.text)}
+});
+document.addEventListener('paste',e=>{
+  if(typingNow()||!S.pages.length)return;
+  const txt=(e.clipboardData&&e.clipboardData.getData('text/plain'))||'';
+  if(CLIP&&(!txt||txt===CLIP.text)){if(pasteObjs())e.preventDefault()}
+  else if(txt.trim()){if(pasteText(txt))e.preventDefault()}
+});
+
 /* ============================================================ annotation drawing */
 function refreshAll(){
   $$('#pages .page').forEach(el=>{const p=S.pages.find(x=>x.id===el._p.id);if(p){el._p=p;drawAnn(el)}});
@@ -714,13 +915,14 @@ function drawAnn(el){
     else if(a.t==='text')al.appendChild(mkTextEl(el,a));
     else if(a.t==='img')al.appendChild(mkImgEl(el,a));
   }
+  markSelected(el);
 }
 const FONTCSS={Helvetica:'Helvetica,Arial,sans-serif',Times:'"Times New Roman",Times,serif',Courier:'"Courier New",Courier,monospace'};
 function place(d,a){d.style.left=`calc(var(--s)*${a.x}px)`;d.style.top=`calc(var(--s)*${a.y}px)`;if(a.t==='img'){d.style.width=`calc(var(--s)*${a.w}px)`;d.style.height=`calc(var(--s)*${a.h}px)`}}
-function selectAnn(d,a,p){$$('.abox.sel').forEach(x=>x.classList.remove('sel'));d.classList.add('sel');S.selAnn={pid:p.id,aid:a.id}}
+function selectAnn(d,a,p){if(!(OSEL.size===1&&OSEL.has(a.id)))setSel([a.id])}
 function removeAnn(pid,aid,quiet){
   mutate(()=>{const p=S.pages.find(x=>x.id===pid);if(p)p.annots=p.annots.filter(a=>a.id!==aid)});
-  S.selAnn=null;
+  S.selAnn=null;OSEL.delete(aid);
 }
 function dragAnn(e,d,el,a,mode){
   e.preventDefault();e.stopPropagation();
@@ -743,6 +945,7 @@ function mkTextEl(el,a){
   t.addEventListener('focus',()=>{snap=snapshot();before=a.text;selectAnn(d,a,p);showTextControls(a)});
   t.addEventListener('input',()=>{a.text=t.innerText.replace(/\n$/,'')});
   t.addEventListener('blur',()=>{
+    d.classList.remove('editing');
     const pp=S.pages.find(q=>q.id===p.id);
     if(a._new){
       const keep=a.text.trim()&&pp;
@@ -754,9 +957,10 @@ function mkTextEl(el,a){
     snap=null;
   });
   t.addEventListener('keydown',e=>{if(e.key==='Escape'){t.blur()}e.stopPropagation()});
-  g.addEventListener('pointerdown',e=>dragAnn(e,d,el,a,'move'));
+  g.addEventListener('pointerdown',e=>{e.stopPropagation();pressObj(e,el,a)});
   x.addEventListener('click',()=>removeAnn(p.id,a.id));
-  d.addEventListener('pointerdown',()=>selectAnn(d,a,p));
+  d.addEventListener('pointerdown',e=>{if(e.target.closest('.del,.grip')||d.classList.contains('editing'))return;pressObj(e,el,a)});
+  d.addEventListener('dblclick',e=>{if(!e.target.closest('.del,.grip'))editBox(d,e)});
   return d;
 }
 function mkImgEl(el,a){
@@ -765,7 +969,7 @@ function mkImgEl(el,a){
   const x=document.createElement('div');x.className='del';x.textContent='×';x.title='Delete';
   const r=document.createElement('div');r.className='rs';r.title='Resize';
   d.append(im,x,r);
-  d.addEventListener('pointerdown',e=>{if(e.target===x||e.target===r)return;selectAnn(d,a,p);dragAnn(e,d,el,a,'move')});
+  d.addEventListener('pointerdown',e=>{if(e.target===x||e.target===r)return;pressObj(e,el,a)});
   r.addEventListener('pointerdown',e=>dragAnn(e,d,el,a,'resize'));
   x.addEventListener('click',e=>{e.stopPropagation();removeAnn(p.id,a.id)});
   return d;
@@ -835,7 +1039,7 @@ function newText(el,pt){
   const a={id:nextId('a'),t:'text',_new:true,x:pt[0],y:pt[1]-S.fsize*.6,text:S.prefill||'',size:S.fsize,font:S.font,bold:S.bold,color:S.colors.text};
   S.prefill=null;
   const d=mkTextEl(el,a);el._al.appendChild(d);
-  const t=d.querySelector('.txt');t.focus();
+  const t=d.querySelector('.txt');d.classList.add('editing');t.focus();
   if(a.text){const r=document.createRange();r.selectNodeContents(t);const s=getSelection();s.removeAllRanges();s.addRange(r)}
 }
 async function editTextClick(e,el){
@@ -848,7 +1052,7 @@ async function editTextClick(e,el){
   const white={id:nextId('a'),t:'rect',x:x-1.5,y:y-1.5,w:(x2-x)+3,h:(y2-y)+size*.35+2.5,fill:'#ffffff',stroke:null,sw:0};
   const ta={id:nextId('a'),t:'text',x:x,y:y+((y2-y)-size*1.2)/2,text:txt,size:+size.toFixed(2),font:S.font,bold:S.bold||bold,color:'#000000'};
   mutate(()=>{p.annots.push(white,ta)});
-  setTimeout(()=>{const pe=$(`.page[data-id="${p.id}"]`);const d=pe&&pe.querySelector(`.tbox[data-id="${ta.id}"] .txt`);if(d){d.focus();const rg=document.createRange();rg.selectNodeContents(d);const s=getSelection();s.removeAllRanges();s.addRange(rg)}},30);
+  setTimeout(()=>{const pe=$(`.page[data-id="${p.id}"]`);const d=pe&&pe.querySelector(`.tbox[data-id="${ta.id}"] .txt`);if(d){d.parentElement.classList.add('editing');d.focus();const rg=document.createRange();rg.selectNodeContents(d);const s=getSelection();s.removeAllRanges();s.addRange(rg)}},30);
 }
 function placePending(el,pt){
   const im=S.pending;if(!im)return;const p=el._p;
@@ -902,13 +1106,20 @@ function dropTextSel(){
   const k=t==='date'?'text':t;if(S.colors[k]!==undefined)$('#color').value=S.colors[k];
 }
 function styleText(key,val){
-  const a=textTarget();if(!a)return false;
-  if(a[key]===val)return true;
-  if(!a._new&&styleKey!==a.id+key){pushHist(snapshot());styleKey=a.id+key}
-  if(key==='size')a.y+=(a.size-val)*.95; /* keep the line sitting where it was */
-  a[key]=val;
-  const d=document.querySelector('.tbox[data-id="'+a.id+'"]');
-  if(d){place(d,a);d.style.fontSize='calc(var(--s)*'+a.size+'px)';d.style.color=a.color;d.style.fontFamily=FONTCSS[a.font]||FONTCSS.Helvetica;d.style.fontWeight=a.bold?'700':'400';d.classList.add('sel')}
+  let list=selList().filter(x=>x.a.t==='text').map(x=>x.a);
+  if(!list.length){const t=textTarget();if(t)list=[t]}
+  if(!list.length)return false;
+  if(list.every(a=>a[key]===val))return true;
+  const kk=list.map(a=>a.id).join()+key;
+  if(!list.some(a=>a._new)&&styleKey!==kk){pushHist(snapshot());styleKey=kk}
+  for(const a of list){
+    if(a[key]===val)continue;
+    if(key==='size')a.y+=(a.size-val)*.95; /* keep the line sitting where it was */
+    a[key]=val;
+    const d=document.querySelector('.tbox[data-id="'+a.id+'"]');
+    if(d){place(d,a);d.style.fontSize='calc(var(--s)*'+a.size+'px)';d.style.color=a.color;d.style.fontFamily=FONTCSS[a.font]||FONTCSS.Helvetica;d.style.fontWeight=a.bold?'700':'400'}
+  }
+  pageEls().forEach(markSelected);
   return true;
 }
 $('#view').addEventListener('pointerdown',e=>{if(!e.target.closest('.tbox'))dropTextSel()},true);
@@ -916,7 +1127,7 @@ $('#view').addEventListener('pointerdown',e=>{if(!e.target.closest('.tbox'))drop
 /* ============================================================ tool UI */
 function setTool(t){
   if(['hl','ul','st'].includes(t)&&markSelection(t))return; /* text already selected: mark it now */
-  dropTextSel();
+  if(t!=='select')setSel([]);else syncTextControls();
   if(t==='sign'){if(!S.pages.length)return toast('Open a PDF first');openSig();return}
   if(t==='image'){if(!S.pages.length)return toast('Open a PDF first');$('#fImg').click();return}
   if(t!=='text')S.prefill=null;
@@ -925,7 +1136,7 @@ function setTool(t){
   const col=['hl','ul','st','areahl','draw','rect','ellipse','line','text','date'].includes(t),wd=['draw','rect','ellipse','line'].includes(t);
   $('#oColor').style.display=col?'':'none';$('#oWidth').style.display=wd?'':'none';$('#oFont').style.display=(t==='text'||t==='date'||t==='edittext')?'':'none';
   if(col)$('#color').value=S.colors[t==='date'?'text':t];
-  const hints={select:'Select text to copy it. Click form fields to fill them in.',edittext:'Click on any line of text to change it.',text:'Click where you want to type.',date:"Click where today's date should go.",hl:'Select text with the mouse to highlight it.',ul:'Select text to underline it.',st:'Select text to strike it out.',areahl:'Drag a box over the area.',draw:'Click and drag to draw.',rect:'Drag to draw a rectangle.',ellipse:'Drag to draw an ellipse.',line:'Drag to draw a line.',whiteout:'Drag over anything you want to cover up.',eraser:'Click a highlight, drawing or shape to remove it.',place:'Click where the item should go.'};
+  const hints={select:'Click an object to select it; drag to move, double-click text to edit. Drag on empty space to select several.',edittext:'Click on any line of text to change it.',text:'Click where you want to type.',date:"Click where today's date should go.",hl:'Select text with the mouse to highlight it.',ul:'Select text to underline it.',st:'Select text to strike it out.',areahl:'Drag a box over the area.',draw:'Click and drag to draw.',rect:'Drag to draw a rectangle.',ellipse:'Drag to draw an ellipse.',line:'Drag to draw a line.',whiteout:'Drag over anything you want to cover up.',eraser:'Click a highlight, drawing or shape to remove it.',place:'Click where the item should go.'};
   $('#hint').textContent=hints[t]||'';
   getSelection().removeAllRanges();
 }
@@ -1221,8 +1432,10 @@ addEventListener('keydown',e=>{
   else if(mod&&k==='f'&&S.pages.length){e.preventDefault();$('#q').focus();$('#q').select()}
   else if(!typing&&mod&&k==='z'){e.preventDefault();e.shiftKey?redo():undo()}
   else if(!typing&&mod&&k==='y'){e.preventDefault();redo()}
-  else if(!typing&&(k==='delete'||k==='backspace')&&S.selAnn){e.preventDefault();removeAnn(S.selAnn.pid,S.selAnn.aid)}
-  else if(k==='escape'&&!typing){closeMenus();closeCtx();setTool('select');S.selAnn=null;$$('.abox.sel').forEach(x=>x.classList.remove('sel'))}
+  else if(!typing&&(k==='delete'||k==='backspace')&&OSEL.size){e.preventDefault();deleteSel()}
+  else if(!typing&&mod&&k==='d'&&OSEL.size){e.preventDefault();duplicateSel()}
+  else if(!typing&&OSEL.size&&!mod&&k.startsWith('arrow')){e.preventDefault();const n=e.shiftKey?10:1;nudge(k==='arrowleft'?-n:k==='arrowright'?n:0,k==='arrowup'?-n:k==='arrowdown'?n:0)}
+  else if(k==='escape'&&!typing){closeMenus();closeCtx();setTool('select');S.selAnn=null;setSel([])}
 });
 addEventListener('beforeunload',e=>{if(anyDirty()){e.preventDefault();e.returnValue=''}});
 ['dragenter','dragover'].forEach(ev=>addEventListener(ev,e=>{if(e.dataTransfer&&[...e.dataTransfer.types].includes('Files')){e.preventDefault();$('#empty').classList.add('drag')}}));
@@ -1284,7 +1497,7 @@ $$('.menu').forEach(m=>{const t=m.querySelector('.mt');
   t.onclick=e=>{e.stopPropagation();const was=m.classList.contains('open');closeMenus();if(!was){m.classList.add('open');menuOpen=true}};
   t.onmouseenter=()=>{if(menuOpen){$$('.menu.open').forEach(x=>x.classList.remove('open'));m.classList.add('open')}}});
 document.addEventListener('click',closeMenus);
-const ACTS={close:()=>closeDoc(),saveas:()=>savePdf(null,null,true),find:()=>{$('#q').focus();$('#q').select()},fit:()=>fitWidth(),actual:()=>setScale(1,false),
+const ACTS={cut:()=>cutSel()||toast('Click an object first, then cut it',2200),copy:()=>copySel()||toast('Click an object first, then copy it',2200),paste:()=>pasteObjs()||toast('Nothing copied yet',2000),dup:()=>duplicateSel()||toast('Click an object first',2000),close:()=>closeDoc(),saveas:()=>savePdf(null,null,true),find:()=>{$('#q').focus();$('#q').select()},fit:()=>fitWidth(),actual:()=>setScale(1,false),
   help:()=>$('#helpDlg').showModal(),privacy:()=>toast('Your files never leave this device. Nothing is uploaded - all editing happens inside your browser.',6000)};
 $$('.mi button').forEach(b=>b.addEventListener('click',e=>{
   e.stopPropagation();closeMenus();if(b.classList.contains('dis'))return;
