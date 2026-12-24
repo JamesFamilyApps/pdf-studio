@@ -389,7 +389,7 @@ body.dragging,body.dragging *{user-select:none!important}
       <label id="oWidth">Thickness <input type="number" id="sw" min="1" max="20" value="2" style="width:60px"></label>
       <label id="oFont">Font
         <select id="font"><option value="__orig__" hidden></option><option>Helvetica</option><option>Times</option><option>Courier</option></select>
-        <input type="number" id="fsize" min="6" max="96" value="14" style="width:60px" title="Size">
+        <input type="number" id="fsize" min="6" max="96" value="12" style="width:60px" title="Size">
         <label style="gap:4px"><input type="checkbox" id="bold"> Bold</label>
         <label style="gap:4px"><input type="checkbox" id="ital"> Italic</label>
       </label>
@@ -538,7 +538,7 @@ const DPR=Math.min(window.devicePixelRatio||1,2);
 const S={docs:[],pages:[],tool:'select',scale:1.25,fit:true,name:'document',uid:1,cur:0,sel:new Set(),
   hist:[],fut:[],form:{},lastForm:null,dirty:false,pending:null,prefill:null,selAnn:null,
   colors:{hl:'#ffe14d',ul:'#ef4444',st:'#ef4444',areahl:'#ffe14d',draw:'#2563eb',rect:'#ef4444',ellipse:'#ef4444',line:'#ef4444',text:'#111111'},
-  sw:2,fsize:14,font:'Helvetica',bold:false,matches:[],mi:-1,query:''};
+  sw:2,fsize:12,font:'Helvetica',bold:false,matches:[],mi:-1,query:''};
 let toastT;
 function toast(m,ms=2600){const t=$('#toast');t.textContent=m;t.classList.add('show');clearTimeout(toastT);toastT=setTimeout(()=>t.classList.remove('show'),ms)}
 function busy(on,msg){$('#busy').classList.toggle('show',!!on);if(msg)$('#busyMsg').textContent=msg}
@@ -1213,7 +1213,7 @@ function setTool(t){
 $$('.tb2[data-tool],.ib[data-tool]').forEach(b=>b.addEventListener('click',()=>setTool(b.dataset.tool)));
 $('#color').oninput=e=>{if(styleText('color',e.target.value))return;const k=S.tool==='date'?'text':S.tool;if(S.colors[k]!==undefined)S.colors[k]=e.target.value};
 $('#sw').oninput=e=>S.sw=+e.target.value||2;
-$('#fsize').oninput=e=>{const v=+e.target.value;if(textTarget()){if(v>=4&&v<=400)styleText('size',v)}else S.fsize=v||14};
+$('#fsize').oninput=e=>{const v=+e.target.value;if(textTarget()){if(v>=4&&v<=400)styleText('size',v)}else S.fsize=v||12};
 $('#font').onchange=e=>{const v=e.target.value;if(v==='__orig__'){const r=PDFFONTS.get((textTarget()||{}).fid||(selList().find(x=>x.a.fid)||{a:{}}).a.fid);styleText(r?{std:false,font:r.std.font,bold:r.std.bold,italic:r.std.italic}:{std:false});return}if(!styleText({font:v,std:true}))S.font=v};
 $('#ital').onchange=e=>{styleText('italic',e.target.checked)};
 $('#bold').onchange=e=>{if(!styleText('bold',e.target.checked))S.bold=e.target.checked};
@@ -1280,11 +1280,13 @@ $('#pgNum').onchange=e=>goPage(Math.max(1,Math.min(S.pages.length,+e.target.valu
 $('#bPrev').onclick=()=>goPage(Math.max(0,S.cur-1));$('#bNext').onclick=()=>goPage(Math.min(S.pages.length-1,S.cur+1));
 function setScale(s,fit){S.scale=Math.max(.25,Math.min(4,s));S.fit=!!fit;syncZoom();if(S.pages.length)rebuild()}
 function syncZoom(){const z=$('#zoom');z.value=S.fit?'fit':String([.5,.75,1,1.25,1.5,2,3].find(v=>Math.abs(v-S.scale)<.01)||'');if(!z.value&&!S.fit){let o=z.querySelector('[data-c]');if(!o){o=document.createElement('option');o.dataset.c=1;z.appendChild(o)}o.value=S.scale;o.textContent=Math.round(S.scale*100)+'%';z.value=S.scale}}
-function fitWidth(noRebuild){const mw=Math.max(...S.pages.map(p=>p.rot%180?p.h:p.w),100);S.scale=Math.max(.25,Math.min(3,($('#view').clientWidth-(innerWidth<760?20:48))/mw));S.fit=true;syncZoom();if(!noRebuild&&S.pages.length)rebuild()}
+function fitWidth(noRebuild){const mw=Math.max(...S.pages.map(p=>p.rot%180?p.h:p.w),100);S.scale=Math.max(.25,Math.min(3,($('#view').clientWidth-(innerWidth<760?20:48))/mw));S.fit=true;S._lastFitW=$('#view').clientWidth;syncZoom();if(!noRebuild&&S.pages.length)rebuild()}
 $('#zoom').onchange=e=>e.target.value==='fit'?fitWidth():setScale(+e.target.value,false);
 $('#bZoomIn').onclick=()=>setScale(S.scale*1.2);$('#bZoomOut').onclick=()=>setScale(S.scale/1.2);
 $('#view').addEventListener('wheel',e=>{if(e.ctrlKey&&S.pages.length){e.preventDefault();clearTimeout(S._wz);S._pz=(S._pz||S.scale)*(e.deltaY<0?1.1:1/1.1);S._wz=setTimeout(()=>{setScale(S._pz);S._pz=null},120)}},{passive:false});
 addEventListener('resize',()=>{if(S.fit&&S.pages.length){clearTimeout(S._rz);S._rz=setTimeout(()=>fitWidth(),200)}});
+/* opening or closing a sidebar, or the page list appearing when a file opens, changes the room for the page: fit again */
+new ResizeObserver(()=>{if(!S.fit||!S.pages.length)return;clearTimeout(S._ro);S._ro=setTimeout(()=>{if($('#view').clientWidth!==S._lastFitW)fitWidth()},100)}).observe($('#view'));
 
 /* ============================================================ search */
 async function runSearch(next){
