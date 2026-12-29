@@ -277,6 +277,19 @@ body.dragging,body.dragging *{user-select:none!important}
       <hr>
       <button data-click="#bTheme" data-i="moon">Switch light / dark</button>
     </div></div>
+    <div class="menu"><button class="mt">Tools</button><div class="mi">
+      <button data-act="t_compress">Compress PDF…</button>
+      <button data-act="t_merge">Merge PDF…</button>
+      <button data-act="t_split">Split PDF…</button>
+      <hr>
+      <button data-act="t_watermark">Add watermark…</button>
+      <button data-act="t_numbers">Add page numbers…</button>
+      <button data-act="t_crop">Crop pages…</button>
+      <hr>
+      <button data-act="t_topics">PDF to JPG…</button>
+      <button data-act="t_fromjpg">JPG to PDF…</button>
+      <button data-act="t_flatten">Flatten / redact to pictures…</button>
+    </div></div>
     <div class="menu"><button class="mt">Sign</button><div class="mi">
       <button data-tool="select" data-need data-i="cursor">Fill in form fields</button>
       <button data-tool="sign" data-need data-i="sign">Add your signature…</button>
@@ -1875,6 +1888,387 @@ async function runPrint(useSystemDialog){
   pEl('prGo').onclick=()=>runPrint(false);pEl('prSystem').onclick=()=>runPrint(true);
   dlg.addEventListener('close',()=>{readPrefs()});
 }
+/* ============================================================ Tools menu (compress, split, merge, watermark, ...) */
+(()=>{
+const L=PDFLib,E=id=>document.getElementById(id);
+const fmtSize=n=>n>=1048576?(n/1048576).toFixed(n>=10485760?1:2)+' MB':Math.max(1,Math.round(n/1024))+' KB';
+const baseName=n=>(n||'document').replace(/\.[^.]+$/,'');
+const esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const tick=()=>new Promise(r=>setTimeout(r,0));
+
+/* ---------- page ranges: "1-3, 5, 8-" ---------- */
+function parseGroups(str,n){
+  str=(str||'').trim();if(!str)return[[...Array(n).keys()]];
+  const out=[];
+  for(const part of str.split(',')){
+    const t=part.trim();if(!t)continue;
+    const m=t.match(/^(\d*)\s*-\s*(\d*)$/),s=t.match(/^\d+$/);let a,b;
+    if(m&&(m[1]||m[2])){a=m[1]?+m[1]:1;b=m[2]?+m[2]:n}else if(s){a=b=+t}else return null;
+    if(a<1||b<a||b>n)return null;
+    out.push(Array.from({length:b-a+1},(_,i)=>a-1+i));
+  }
+  return out.length?out:null;
+}
+const parseRange=(s,n)=>{const g=parseGroups(s,n);return g?[...new Set(g.flat())].sort((a,b)=>a-b):null};
+
+/* ---------- zip (store only) ---------- */
+const CRC=(()=>{const t=new Uint32Array(256);for(let n=0;n<256;n++){let c=n;for(let k=0;k<8;k++)c=c&1?0xEDB88320^(c>>>1):c>>>1;t[n]=c>>>0}return t})();
+const crc32=b=>{let c=~0;for(let i=0;i<b.length;i++)c=CRC[(c^b[i])&255]^(c>>>8);return~c>>>0};
+function makeZip(files){
+  const enc=new TextEncoder(),parts=[],cen=[];let off=0;
+  for(const f of files){
+    const nm=enc.encode(f.name),crc=crc32(f.bytes),sz=f.bytes.length;
+    const h=new DataView(new ArrayBuffer(30));
+    h.setUint32(0,0x04034b50,true);h.setUint16(4,20,true);h.setUint16(6,0x0800,true);h.setUint16(8,0,true);
+    h.setUint16(10,0,true);h.setUint16(12,0x21,true);h.setUint32(14,crc,true);h.setUint32(18,sz,true);h.setUint32(22,sz,true);h.setUint16(26,nm.length,true);
+    parts.push(new Uint8Array(h.buffer),nm,f.bytes);
+    const c=new DataView(new ArrayBuffer(46));
+    c.setUint32(0,0x02014b50,true);c.setUint16(4,20,true);c.setUint16(6,20,true);c.setUint16(8,0x0800,true);c.setUint16(12,0,true);c.setUint16(14,0x21,true);
+    c.setUint32(16,crc,true);c.setUint32(20,sz,true);c.setUint32(24,sz,true);c.setUint16(28,nm.length,true);c.setUint32(42,off,true);
+    cen.push(new Uint8Array(c.buffer),nm);
+    off+=30+nm.length+sz;
+  }
+  const cs=cen.reduce((a,b)=>a+b.length,0),e=new DataView(new ArrayBuffer(22));
+  e.setUint32(0,0x06054b50,true);e.setUint16(8,files.length,true);e.setUint16(10,files.length,true);e.setUint32(12,cs,true);e.setUint32(16,off,true);
+  return new Blob([...parts,...cen,new Uint8Array(e.buffer)],{type:'application/zip'});
+}
+
+/* ---------- saving ---------- */
+async function saveBlob(blob,name){
+  const ext=(name.match(/\.[^.]+$/)||['.pdf'])[0].toLowerCase();
+  if(canPick){
+    try{
+      const h=await showSaveFilePicker({suggestedName:name,types:[{description:ext.slice(1).toUpperCase()+' file',accept:{[blob.type||'application/octet-stream']:[ext]}}]});
+      const w=await h.createWritable();await w.write(blob);await w.close();return true;
+    }catch(e){if(e&&e.name==='AbortError')return false;console.warn('picker failed, downloading',e)}
+  }
+  const url=URL.createObjectURL(blob),a=document.createElement('a');
+  a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),20000);return true;
+}
+
+/* ---------- source: the open document or a chosen file ---------- */
+async function getSrc(fileInput){
+  const f=fileInput&&fileInput.files[0];
+  if(f){
+    if(isImg(f))throw new Error('Choose a PDF file here (to turn pictures into a PDF use "JPG to PDF").');
+    return{bytes:new Uint8Array(await f.arrayBuffer()),name:baseName(f.name)};
+  }
+  if(!S.pages.length)throw new Error('Open a PDF first, or choose a file below.');
+  commitTyping();
+  return{bytes:await buildPdf(S.pages),name:S.name||'document'};
+}
+const loadLib=b=>L.PDFDocument.load(b,{ignoreEncryption:true,throwOnInvalidObject:false,updateMetadata:false});
+async function openPdfjs(bytes){
+  const task=pdfjsLib.getDocument({data:bytes.slice()});
+  task.onPassword=(cb,reason)=>{const pw=prompt(reason===2?'Wrong password. Try again:':'This PDF is password protected. Enter the password:');pw===null?task.destroy():cb(pw)};
+  return task.promise;
+}
+async function renderCanvas(pdf,i,scale){
+  const pg=await pdf.getPage(i),vp=pg.getViewport({scale});
+  const c=document.createElement('canvas');c.width=Math.max(1,Math.round(vp.width));c.height=Math.max(1,Math.round(vp.height));
+  const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);
+  await pg.render({canvasContext:g,viewport:vp,intent:'print'}).promise;
+  return{canvas:c,w:pg.getViewport({scale:1}).width,h:pg.getViewport({scale:1}).height};
+}
+const toBlob=(c,type,q)=>new Promise(r=>c.toBlob(r,type,q));
+const u8=async b=>new Uint8Array(await b.arrayBuffer());
+
+/* ---------- compress ---------- */
+async function rasterize(bytes,dpi,q,prog){
+  const pdf=await openPdfjs(bytes),out=await L.PDFDocument.create();
+  for(let i=1;i<=pdf.numPages;i++){
+    prog(`Page ${i} of ${pdf.numPages}…`);await tick();
+    const{canvas,w,h}=await renderCanvas(pdf,i,dpi/72);
+    const jpg=await out.embedJpg(await u8(await toBlob(canvas,'image/jpeg',q)));
+    out.addPage([w,h]).drawImage(jpg,{x:0,y:0,width:w,height:h});
+    canvas.width=canvas.height=1;
+  }
+  out.setProducer('PDF Studio');
+  return out.save({useObjectStreams:true});
+}
+async function shrinkImages(bytes,maxDim,q,prog){
+  const doc=await loadLib(bytes),N=n=>L.PDFName.of(n);
+  const objs=doc.context.enumerateIndirectObjects().filter(([,o])=>o instanceof L.PDFRawStream);
+  let done=0,changed=0;
+  for(const[ref,st]of objs){
+    const d=st.dict;
+    if(String(d.get(N('Subtype')))!=='/Image')continue;
+    done++;if(done%3===0){prog(`Image ${done}…`);await tick()}
+    try{
+      if(String(d.get(N('ImageMask')))==='true'||d.has(N('Mask')))continue;
+      const w=d.get(N('Width')).asNumber(),h=d.get(N('Height')).asNumber();
+      const filt=String(d.get(N('Filter'))||''),cs=String(d.get(N('ColorSpace'))||'');
+      const raw=st.getContents();
+      if(raw.length<12000)continue;
+      let src;
+      if(filt==='/DCTDecode'){
+        if(!/DeviceRGB|DeviceGray|ICCBased|CalRGB/.test(cs))continue;
+        src=await createImageBitmap(new Blob([raw],{type:'image/jpeg'}),{imageOrientation:'none'});
+      }else if(filt==='/FlateDecode'){
+        if(!/^\/Device(RGB|Gray)$/.test(cs)||d.get(N('BitsPerComponent')).asNumber()!==8||d.has(N('Decode')))continue;
+        const comps=cs==='/DeviceRGB'?3:1,data=L.decodePDFRawStream(st).decode();
+        if(data.length!==w*h*comps)continue;
+        const id=new ImageData(w,h),o=id.data;
+        if(comps===3)for(let i=0,j=0;i<o.length;i+=4,j+=3){o[i]=data[j];o[i+1]=data[j+1];o[i+2]=data[j+2];o[i+3]=255}
+        else for(let i=0,j=0;i<o.length;i+=4,j++){o[i]=o[i+1]=o[i+2]=data[j];o[i+3]=255}
+        src=await createImageBitmap(id);
+      }else continue;
+      const k=Math.min(1,maxDim/Math.max(w,h)),nw=Math.max(1,Math.round(w*k)),nh=Math.max(1,Math.round(h*k));
+      const c=document.createElement('canvas');c.width=nw;c.height=nh;
+      const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,nw,nh);g.imageSmoothingQuality='high';g.drawImage(src,0,0,nw,nh);
+      src.close&&src.close();
+      const nb=await u8(await toBlob(c,'image/jpeg',q));
+      if(nb.length>raw.length*0.9)continue;
+      const ns=doc.context.stream(nb,{Type:'XObject',Subtype:'Image',Width:nw,Height:nh,ColorSpace:'DeviceRGB',BitsPerComponent:8,Filter:'DCTDecode'});
+      if(d.has(N('SMask')))ns.dict.set(N('SMask'),d.get(N('SMask')));
+      doc.context.assign(ref,ns);changed++;
+    }catch(e){console.warn('image skipped',e)}
+  }
+  doc.setProducer('PDF Studio');
+  return{bytes:await doc.save({useObjectStreams:true}),changed};
+}
+
+/* ---------- tool definitions ---------- */
+const SRC=`<div class="tlsrc"><div class="tlnote" id="tlSrcNote"></div><label class="tlrow">Use a different PDF instead <input type="file" id="tlSrc" accept="application/pdf,.pdf"></label></div>`;
+const TOOLS={
+compress:{title:'Compress PDF',src:true,
+ form:`<p class="tlnote">Makes the file smaller so it is easy to email or upload.</p>
+ <label class="tlopt"><input type="radio" name="tlLvl" value="low"><b>Light</b><span>Best quality, a little smaller. Text stays selectable.</span></label>
+ <label class="tlopt"><input type="radio" name="tlLvl" value="rec" checked><b>Recommended</b><span>Good quality, much smaller. Text stays selectable.</span></label>
+ <label class="tlopt"><input type="radio" name="tlLvl" value="high"><b>Strong</b><span>Smallest file that keeps text selectable. Pictures look softer.</span></label>
+ <label class="tlopt"><input type="radio" name="tlLvl" value="max"><b>Extreme</b><span>Turns every page into a picture. Smallest, but text can no longer be selected or searched.</span></label>`,
+ async run(o,prog){
+  const src=await getSrc(E('tlSrc')),lvl=document.querySelector('input[name=tlLvl]:checked').value;
+  let bytes,detail='';
+  if(lvl==='max')bytes=await rasterize(src.bytes,100,.55,prog);
+  else{
+    const cfg={low:[2400,.82],rec:[1700,.66],high:[1200,.5]}[lvl];
+    const r=await shrinkImages(src.bytes,cfg[0],cfg[1],prog);bytes=r.bytes;
+    detail=r.changed?` ${r.changed} picture${r.changed>1?'s were':' was'} recompressed.`:' No large pictures were found to shrink.';
+  }
+  const before=src.bytes.length,after=bytes.length;
+  if(after>=before){
+    if(lvl!=='max')return{files:[],note:`This file is already well compressed (${fmtSize(before)}), so it was left as it is.${detail}`+' Try "Extreme" if you need it smaller and can live without selectable text.'};
+    return{files:[],note:`Extreme made this file bigger (${fmtSize(before)} to ${fmtSize(after)}), so it was not kept.`};
+  }
+  return{files:[{name:src.name+'-compressed.pdf',bytes,mime:'application/pdf'}],note:`${fmtSize(before)} to ${fmtSize(after)} - ${Math.round((1-after/before)*100)}% smaller.${detail}`};
+ }},
+split:{title:'Split PDF',src:true,
+ form:`<label class="tlopt"><input type="radio" name="tlSp" value="ranges" checked><b>By page ranges</b><span>Each range becomes its own file. Example: <code>1-3, 4-6, 7-</code></span></label>
+ <input type="text" id="tlRanges" placeholder="1-3, 4-6, 7-" class="tlwide">
+ <label class="tlopt"><input type="radio" name="tlSp" value="every"><b>Every N pages</b><span>Cut the document into equal parts.</span></label>
+ <label class="tlrow">Pages per file <input type="number" id="tlEvery" min="1" value="1" style="width:70px"></label>
+ <label class="tlopt"><input type="radio" name="tlSp" value="each"><b>Every page separately</b><span>One file per page.</span></label>`,
+ async run(o,prog){
+  const src=await getSrc(E('tlSrc')),doc=await loadLib(src.bytes),n=doc.getPageCount(),mode=document.querySelector('input[name=tlSp]:checked').value;
+  let groups;
+  if(mode==='ranges'){groups=parseGroups(E('tlRanges').value,n);if(!E('tlRanges').value.trim()||!groups)throw new Error(`Enter page ranges between 1 and ${n}, for example 1-3, 4-6.`)}
+  else{const k=mode==='each'?1:Math.max(1,Math.floor(+E('tlEvery').value)||1);groups=[];for(let i=0;i<n;i+=k)groups.push(Array.from({length:Math.min(k,n-i)},(_,j)=>i+j))}
+  const files=[];
+  for(let g=0;g<groups.length;g++){
+    prog(`File ${g+1} of ${groups.length}…`);await tick();
+    const out=await L.PDFDocument.create();(await out.copyPages(doc,groups[g])).forEach(p=>out.addPage(p));
+    const a=groups[g][0]+1,b=groups[g][groups[g].length-1]+1;
+    files.push({name:`${src.name}-${a===b?'page '+a:'pages '+a+'-'+b}.pdf`,bytes:await out.save({useObjectStreams:true}),mime:'application/pdf'});
+  }
+  return{files,note:`Made ${files.length} file${files.length>1?'s':''} from ${n} pages.`+(files.length>1?' They are bundled in one ZIP.':''),zipName:src.name+'-split.zip'};
+ }},
+merge:{title:'Merge PDF',merge:true,
+ form:`<p class="tlnote">Combine PDFs (and pictures) into one. Drag the order with the arrows.</p>
+ <div id="tlList" class="tllist"></div>
+ <label class="tlrow"><button type="button" id="tlAddFiles">Add files…</button><input type="file" id="tlMulti" multiple accept="application/pdf,.pdf,image/*" hidden></label>`,
+ async run(o,prog){
+  if(MERGE.length<2)throw new Error('Add at least two files to merge.');
+  const out=await L.PDFDocument.create();let i=0;
+  for(const it of MERGE){
+    prog(`File ${++i} of ${MERGE.length}…`);await tick();
+    if(it.img){await addImagePage(out,it.file,{size:'fit',margin:0})}
+    else{const bytes=it.cur?await buildPdf(S.pages):new Uint8Array(await it.file.arrayBuffer());
+      const d=await loadLib(bytes);(await out.copyPages(d,d.getPageIndices())).forEach(p=>out.addPage(p))}
+  }
+  out.setProducer('PDF Studio');
+  return{files:[{name:'merged.pdf',bytes:await out.save({useObjectStreams:true}),mime:'application/pdf'}],note:`Merged ${MERGE.length} files into ${out.getPageCount()} pages.`};
+ }},
+watermark:{title:'Add watermark',src:true,
+ form:`<label class="tlrow">Text <input type="text" id="tlWmText" value="CONFIDENTIAL" class="tlwide"></label>
+ <label class="tlrow">Size <input type="number" id="tlWmSize" min="8" max="400" value="72" style="width:80px"> pt</label>
+ <label class="tlrow">Colour <input type="color" id="tlWmColor" value="#cc0000"></label>
+ <label class="tlrow">Opacity <input type="range" id="tlWmOp" min="5" max="100" value="25"></label>
+ <label class="tlrow">Angle <select id="tlWmAng"><option value="45" selected>Diagonal</option><option value="0">Straight across</option><option value="90">Vertical</option></select></label>
+ <label class="tlrow">Pages <input type="text" id="tlWmPages" placeholder="All pages  (or 1-3, 5)" class="tlwide"></label>`,
+ async run(o,prog){
+  const src=await getSrc(E('tlSrc')),doc=await loadLib(src.bytes),n=doc.getPageCount();
+  const txt=E('tlWmText').value.trim();if(!txt)throw new Error('Type the watermark text.');
+  const idx=parseRange(E('tlWmPages').value,n);if(!idx)throw new Error(`Enter page numbers between 1 and ${n}.`);
+  const font=await doc.embedFont(L.StandardFonts.HelveticaBold),size=Math.max(8,+E('tlWmSize').value||72),ang=+E('tlWmAng').value*Math.PI/180;
+  const hex=E('tlWmColor').value,col=L.rgb(parseInt(hex.slice(1,3),16)/255,parseInt(hex.slice(3,5),16)/255,parseInt(hex.slice(5,7),16)/255),op=+E('tlWmOp').value/100;
+  const w=font.widthOfTextAtSize(txt,size),h=size*.35;
+  for(const i of idx){
+    const p=doc.getPage(i),b=p.getCropBox?p.getCropBox():p.getSize(),cx=b.x+b.width/2,cy=b.y+b.height/2;
+    p.drawText(txt,{x:cx-(w/2)*Math.cos(ang)+h*Math.sin(ang),y:cy-(w/2)*Math.sin(ang)-h*Math.cos(ang),size,font,color:col,opacity:op,rotate:L.degrees(ang*180/Math.PI)});
+  }
+  return{files:[{name:src.name+'-watermarked.pdf',bytes:await doc.save({useObjectStreams:true}),mime:'application/pdf'}],note:`Watermark added to ${idx.length} page${idx.length>1?'s':''}.`};
+ }},
+numbers:{title:'Add page numbers',src:true,
+ form:`<label class="tlrow">Position <select id="tlPnPos"><option value="bc" selected>Bottom centre</option><option value="br">Bottom right</option><option value="bl">Bottom left</option><option value="tc">Top centre</option><option value="tr">Top right</option><option value="tl">Top left</option></select></label>
+ <label class="tlrow">Format <select id="tlPnFmt"><option value="n" selected>1, 2, 3</option><option value="pn">Page 1</option><option value="nn">1 / 10</option><option value="pnn">Page 1 of 10</option></select></label>
+ <label class="tlrow">First number <input type="number" id="tlPnStart" value="1" min="0" style="width:80px"></label>
+ <label class="tlrow">Size <input type="number" id="tlPnSize" value="11" min="6" max="48" style="width:70px"> pt</label>
+ <label class="tlrow">Pages <input type="text" id="tlPnPages" placeholder="All pages  (or 2-10)" class="tlwide"></label>`,
+ async run(o,prog){
+  const src=await getSrc(E('tlSrc')),doc=await loadLib(src.bytes),n=doc.getPageCount();
+  const idx=parseRange(E('tlPnPages').value,n);if(!idx)throw new Error(`Enter page numbers between 1 and ${n}.`);
+  const font=await doc.embedFont(L.StandardFonts.Helvetica),size=Math.max(6,+E('tlPnSize').value||11),start=Math.floor(+E('tlPnStart').value||0),pos=E('tlPnPos').value,fmt=E('tlPnFmt').value;
+  idx.forEach((i,k)=>{
+    const num=start+k,tot=start+idx.length-1;
+    const t={n:`${num}`,pn:`Page ${num}`,nn:`${num} / ${tot}`,pnn:`Page ${num} of ${tot}`}[fmt];
+    const p=doc.getPage(i),b=p.getCropBox?p.getCropBox():p.getSize(),w=font.widthOfTextAtSize(t,size),m=30;
+    const x=pos[1]==='c'?b.x+(b.width-w)/2:pos[1]==='l'?b.x+m:b.x+b.width-m-w,y=pos[0]==='b'?b.y+m*.8:b.y+b.height-m*.8-size*.7;
+    p.drawText(t,{x,y,size,font,color:L.rgb(.1,.1,.1)});
+  });
+  return{files:[{name:src.name+'-numbered.pdf',bytes:await doc.save({useObjectStreams:true}),mime:'application/pdf'}],note:`Numbers added to ${idx.length} page${idx.length>1?'s':''}.`};
+ }},
+crop:{title:'Crop pages',src:true,
+ form:`<p class="tlnote">Trim the same amount off the edges of each chosen page.</p>
+ <label class="tlrow">Units <select id="tlCrU"><option value="72">inches</option><option value="2.83465">millimetres</option><option value="28.3465">centimetres</option></select></label>
+ <div class="tlgrid"><label>Top <input type="number" id="tlCrT" min="0" step="0.1" value="0.5"></label><label>Bottom <input type="number" id="tlCrB" min="0" step="0.1" value="0.5"></label>
+ <label>Left <input type="number" id="tlCrL" min="0" step="0.1" value="0.5"></label><label>Right <input type="number" id="tlCrR" min="0" step="0.1" value="0.5"></label></div>
+ <label class="tlrow">Pages <input type="text" id="tlCrPages" placeholder="All pages  (or 1-3, 5)" class="tlwide"></label>`,
+ async run(o,prog){
+  const src=await getSrc(E('tlSrc')),doc=await loadLib(src.bytes),n=doc.getPageCount();
+  const idx=parseRange(E('tlCrPages').value,n);if(!idx)throw new Error(`Enter page numbers between 1 and ${n}.`);
+  const u=+E('tlCrU').value,g=id=>Math.max(0,+E(id).value||0)*u,t=g('tlCrT'),b=g('tlCrB'),l=g('tlCrL'),r=g('tlCrR');
+  for(const i of idx){
+    const p=doc.getPage(i),c=p.getCropBox(),w=c.width-l-r,h=c.height-t-b;
+    if(w<20||h<20)throw new Error(`Page ${i+1} would be left with almost nothing. Use smaller margins.`);
+    p.setCropBox(c.x+l,c.y+b,w,h);
+  }
+  return{files:[{name:src.name+'-cropped.pdf',bytes:await doc.save({useObjectStreams:true}),mime:'application/pdf'}],note:`Cropped ${idx.length} page${idx.length>1?'s':''}.`};
+ }},
+topics:{title:'PDF to JPG',src:true,
+ form:`<label class="tlrow">Pages <input type="text" id="tlImPages" placeholder="All pages  (or 1-3, 5)" class="tlwide"></label>
+ <label class="tlrow">Format <select id="tlImFmt"><option value="jpg" selected>JPG (smaller)</option><option value="png">PNG (sharper text)</option></select></label>
+ <label class="tlrow">Quality <select id="tlImDpi"><option value="100">Screen (100 dpi)</option><option value="150" selected>Good (150 dpi)</option><option value="220">High (220 dpi)</option><option value="300">Print (300 dpi)</option></select></label>`,
+ async run(o,prog){
+  const src=await getSrc(E('tlSrc')),pdf=await openPdfjs(src.bytes),n=pdf.numPages;
+  const idx=parseRange(E('tlImPages').value,n);if(!idx)throw new Error(`Enter page numbers between 1 and ${n}.`);
+  const png=E('tlImFmt').value==='png',dpi=+E('tlImDpi').value,files=[],pad=String(n).length;
+  for(let k=0;k<idx.length;k++){
+    prog(`Page ${k+1} of ${idx.length}…`);await tick();
+    const{canvas}=await renderCanvas(pdf,idx[k]+1,dpi/72);
+    const b=await toBlob(canvas,png?'image/png':'image/jpeg',.9);canvas.width=canvas.height=1;
+    files.push({name:`${src.name}-page-${String(idx[k]+1).padStart(pad,'0')}.${png?'png':'jpg'}`,bytes:await u8(b),mime:png?'image/png':'image/jpeg'});
+  }
+  return{files,note:`Made ${files.length} picture${files.length>1?'s':''}.`+(files.length>1?' They are bundled in one ZIP.':''),zipName:src.name+'-images.zip'};
+ }},
+fromjpg:{title:'JPG to PDF',
+ form:`<p class="tlnote">Turn pictures into a PDF, one picture per page.</p>
+ <div id="tlList" class="tllist"></div>
+ <label class="tlrow"><button type="button" id="tlAddFiles">Add pictures…</button><input type="file" id="tlMulti" multiple accept="image/*" hidden></label>
+ <label class="tlrow">Page size <select id="tlIpSize"><option value="fit">Same as the picture</option><option value="a4" selected>A4</option><option value="letter">US Letter</option></select></label>
+ <label class="tlrow">Margin <select id="tlIpMar"><option value="0">None</option><option value="18" selected>Small</option><option value="36">Large</option></select></label>`,
+ imgs:true,
+ async run(o,prog){
+  if(!MERGE.length)throw new Error('Add at least one picture.');
+  const out=await L.PDFDocument.create();let i=0;
+  for(const it of MERGE){prog(`Picture ${++i} of ${MERGE.length}…`);await tick();await addImagePage(out,it.file,{size:E('tlIpSize').value,margin:+E('tlIpMar').value})}
+  out.setProducer('PDF Studio');
+  return{files:[{name:'pictures.pdf',bytes:await out.save({useObjectStreams:true}),mime:'application/pdf'}],note:`Made a ${out.getPageCount()}-page PDF.`};
+ }},
+flatten:{title:'Flatten to pictures (secure)',src:true,
+ form:`<p class="tlnote">Turns every page into a flat picture. Anything hidden underneath black boxes, highlights or signatures is gone for good, and form fields and comments become part of the page. Use this to <b>redact</b>: draw black boxes with the Rectangle tool, then flatten.</p>
+ <label class="tlrow">Quality <select id="tlFlDpi"><option value="110">Small file (110 dpi)</option><option value="150" selected>Good (150 dpi)</option><option value="220">High (220 dpi)</option></select></label>`,
+ async run(o,prog){
+  const src=await getSrc(E('tlSrc')),bytes=await rasterize(src.bytes,+E('tlFlDpi').value,.85,prog);
+  return{files:[{name:src.name+'-flattened.pdf',bytes,mime:'application/pdf'}],note:`Done - ${fmtSize(bytes.length)}. Text in the new file can no longer be selected or searched.`};
+ }}
+};
+
+/* ---------- pictures -> pdf pages ---------- */
+async function addImagePage(out,file,{size,margin}){
+  const im=await normImage(file,3000),isPng=/^data:image\/png/.test(im.data);
+  const bytes=Uint8Array.from(atob(im.data.split(',')[1]),c=>c.charCodeAt(0));
+  const emb=isPng?await out.embedPng(bytes):await out.embedJpg(bytes);
+  let pw,ph;
+  if(size==='fit'){pw=im.w*.75;ph=im.h*.75}
+  else{[pw,ph]=size==='letter'?[612,792]:[595.28,841.89];if(im.w>im.h)[pw,ph]=[ph,pw]}
+  const m=size==='fit'?+margin||0:margin,k=Math.min((pw-2*m)/im.w,(ph-2*m)/im.h),w=im.w*k,h=im.h*k;
+  out.addPage([pw,ph]).drawImage(emb,{x:(pw-w)/2,y:(ph-h)/2,width:w,height:h});
+}
+
+/* ---------- dialog ---------- */
+let MERGE=[],cur=null,result=null;
+const css=document.createElement('style');
+css.textContent=`#tlDlg{width:min(560px,94vw)}
+#tlDlg .tlnote{margin:0 0 10px;color:var(--muted);font-size:12.5px}
+#tlDlg .tlopt{display:grid;grid-template-columns:20px 1fr;column-gap:6px;padding:7px 9px;border:1px solid var(--line);border-radius:8px;margin:0 0 6px;cursor:pointer}
+#tlDlg .tlopt:has(input:checked){border-color:var(--accent);background:var(--panel2)}
+#tlDlg .tlopt b{font-weight:600}#tlDlg .tlopt span{grid-column:2;color:var(--muted);font-size:12px}
+#tlDlg .tlrow{display:flex;align-items:center;gap:10px;margin:8px 0}
+#tlDlg .tlwide{flex:1;min-width:0}
+#tlDlg .tlsrc{margin-top:12px;padding-top:10px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+#tlDlg .tlgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}#tlDlg .tlgrid label{display:flex;gap:8px;align-items:center}#tlDlg .tlgrid input{width:80px}
+#tlDlg .tllist{border:1px solid var(--line);border-radius:8px;min-height:56px;max-height:230px;overflow:auto;margin-bottom:8px}
+#tlDlg .tli{display:flex;align-items:center;gap:6px;padding:6px 9px;border-bottom:1px solid var(--line)}#tlDlg .tli:last-child{border-bottom:0}
+#tlDlg .tli span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#tlDlg .tli button{padding:2px 7px}
+#tlDlg .tlempty{padding:16px;text-align:center;color:var(--muted)}
+#tlDlg #tlOut{margin-top:12px;padding:10px 12px;border-radius:8px;background:var(--panel2);display:none}
+#tlDlg #tlOut.err{color:var(--danger)}
+#tlDlg code{background:var(--panel2);padding:0 4px;border-radius:3px}`;
+document.head.appendChild(css);
+const dlg=document.createElement('dialog');dlg.id='tlDlg';
+dlg.innerHTML=`<div class="dlg"><h2 id="tlTitle"></h2><div id="tlBody"></div><div id="tlOut"><div id="tlMsg"></div><div class="row" id="tlRes" style="margin-top:8px;gap:8px"></div></div>
+<div class="row" style="justify-content:flex-end;gap:8px;margin-top:16px"><button id="tlClose">Close</button><button class="primary" id="tlGo">Go</button></div></div>`;
+document.body.appendChild(dlg);
+
+function drawList(){
+  const box=E('tlList');if(!box)return;
+  box.innerHTML=MERGE.length?'':'<div class="tlempty">No files yet - click "Add files…"</div>';
+  MERGE.forEach((it,i)=>{
+    const r=document.createElement('div');r.className='tli';
+    r.innerHTML=`<span>${esc(it.cur?'Current document ('+it.name+')':it.name)}</span><button data-a="up" ${i?'':'disabled'}>↑</button><button data-a="dn" ${i<MERGE.length-1?'':'disabled'}>↓</button><button data-a="rm">✕</button>`;
+    r.onclick=e=>{const a=e.target.dataset&&e.target.dataset.a;if(!a)return;
+      if(a==='rm')MERGE.splice(i,1);else{const j=a==='up'?i-1:i+1;[MERGE[i],MERGE[j]]=[MERGE[j],MERGE[i]]}drawList()};
+    box.appendChild(r);
+  });
+}
+function showOut(msg,err,files,zipName){
+  E('tlOut').style.display='block';E('tlOut').classList.toggle('err',!!err);E('tlMsg').textContent=msg;
+  const res=E('tlRes');res.replaceChildren();result=null;
+  if(!files||!files.length)return;
+  result=files.length>1?{name:zipName||'files.zip',blob:makeZip(files)}:{name:files[0].name,blob:new Blob([files[0].bytes],{type:files[0].mime})};
+  if(files.length===1&&files[0].mime==='application/pdf'){
+    const b=document.createElement('button');b.className='primary';b.textContent='Open it';
+    b.onclick=async()=>{dlg.close();await openFiles([new File([files[0].bytes],files[0].name,{type:'application/pdf'})])};res.appendChild(b);
+  }
+  const s=document.createElement('button');s.textContent=canPick?'Save…':'Download';
+  s.onclick=async()=>{if(await saveBlob(result.blob,result.name))toast('Saved '+result.name)};res.appendChild(s);
+}
+function openTool(id){
+  const T=TOOLS[id];cur=id;result=null;
+  E('tlTitle').textContent=T.title;E('tlBody').innerHTML=T.form+(T.src?SRC:'');E('tlOut').style.display='none';
+  E('tlGo').textContent=T.title.split(' ')[0]==='Compress'?'Compress':'Start';E('tlGo').disabled=false;
+  if(T.src){const n=E('tlSrcNote');n.textContent=S.pages.length?`Working on the open document: "${S.name}".`:'No document is open - choose a PDF below.'}
+  if(T.merge||T.imgs){
+    MERGE=[];if(T.merge&&S.pages.length)MERGE.push({cur:true,name:S.name});
+    const inp=E('tlMulti');E('tlAddFiles').onclick=()=>inp.click();
+    inp.onchange=()=>{for(const f of inp.files){if(T.imgs&&!isImg(f))continue;MERGE.push({file:f,name:f.name,img:isImg(f)})}inp.value='';drawList()};
+    drawList();
+  }
+  dlg.showModal();
+}
+E('tlClose').onclick=()=>dlg.close();
+E('tlGo').onclick=async()=>{
+  const T=TOOLS[cur],go=E('tlGo');go.disabled=true;E('tlOut').style.display='block';E('tlOut').classList.remove('err');E('tlRes').replaceChildren();
+  const prog=m=>{E('tlMsg').textContent='Working… '+m};prog('');
+  try{const r=await T.run({},prog);showOut(r.note,false,r.files,r.zipName)}
+  catch(e){console.error(e);showOut(e&&e.message?e.message:'Something went wrong.',true)}
+  go.disabled=false;
+};
+Object.assign(ACTS,Object.fromEntries(Object.keys(TOOLS).map(k=>['t_'+k,()=>openTool(k)])));
+window.PDFTOOLS={compress:async(bytes,lvl)=>{const c={low:[2400,.82],rec:[1700,.66],high:[1200,.5]}[lvl||'rec'];return(await shrinkImages(bytes,c[0],c[1],()=>{})).bytes},parseGroups,makeZip,rasterize,split:null};
+})();
 </script>
 </body>
 </html>
