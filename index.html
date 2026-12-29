@@ -594,8 +594,18 @@ async function addPdf(bytes,name){
   const task=pdfjsLib.getDocument({data:bytes.slice(),fontExtraProperties:true});
   let usedPw='';
   task.onPassword=(cb,reason)=>{const pw=prompt(reason===2?'Wrong password. Try again:':'This PDF is password protected. Enter the password:');if(pw===null)task.destroy();else{usedPw=pw;cb(pw)}};
-  const pdf=await task.promise;
-  try{const d=await decryptPdf(bytes,usedPw);if(d)bytes=d}catch(e){console.warn('could not unlock for editing',e);toast('This PDF is protected and may not save correctly: '+(e.message||e),6000)}
+  let pdf=await task.promise;
+  try{const d=await decryptPdf(bytes,usedPw);if(d)bytes=d}
+  catch(e){
+    /* last resort: a picture-based copy, so the file can still be filled in, annotated, saved and printed */
+    console.warn('could not unlock for editing',e);
+    try{
+      const out=await PDFLib.PDFDocument.create();
+      for(let i=1;i<=pdf.numPages;i++){const pg=await pdf.getPage(i),v=pg.getViewport({scale:150/72}),c=document.createElement('canvas');c.width=Math.round(v.width);c.height=Math.round(v.height);const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);await pg.render({canvasContext:g,viewport:v,intent:'print'}).promise;const j=await out.embedJpg(new Uint8Array(await(await new Promise(r=>c.toBlob(r,'image/jpeg',.9))).arrayBuffer()));const v1=pg.getViewport({scale:1});out.addPage([v1.width,v1.height]).drawImage(j,{x:0,y:0,width:v1.width,height:v1.height})}
+      bytes=await out.save();pdf=await pdfjsLib.getDocument({data:bytes.slice(),fontExtraProperties:true}).promise;
+      toast('This PDF has a lock that cannot be removed, so it was opened as a picture-based copy. You can still fill it in, sign, annotate, print and save it, but its original text is not selectable.',9000);
+    }catch(e2){console.error(e2);toast('This PDF is protected and may not save correctly: '+(e.message||e),6000)}
+  }
   const doc={id:nextId('d'),name,bytes,pdf};
   const out=[];
   for(let i=1;i<=pdf.numPages;i++){
@@ -2413,6 +2423,24 @@ async function aesDec(key,data){
   const k=await crypto.subtle.importKey('raw',key,'AES-CBC',false,['decrypt']);
   return new Uint8Array(await crypto.subtle.decrypt({name:'AES-CBC',iv:data.subarray(0,16)},k,data.subarray(16)));
 }
+const sha=async(alg,d)=>new Uint8Array(await crypto.subtle.digest(alg,d));
+async function cbcEnc(key,iv,data){const k=await crypto.subtle.importKey('raw',key,'AES-CBC',false,['encrypt']);return new Uint8Array(await crypto.subtle.encrypt({name:'AES-CBC',iv},k,data)).subarray(0,data.length)}
+/* AES-CBC without padding (the browser insists on padding, so a valid padding block is added by hand) */
+async function cbcDecRaw(key,iv,data){
+  const last=data.subarray(data.length-16),pad=await cbcEnc(key,last,new Uint8Array(16).fill(16));
+  const k=await crypto.subtle.importKey('raw',key,'AES-CBC',false,['decrypt']);
+  return new Uint8Array(await crypto.subtle.decrypt({name:'AES-CBC',iv},k,cat(data,pad.subarray(0,16))));
+}
+async function hash2B(pw,salt,udata){
+  let K=await sha('SHA-256',cat(pw,salt,udata)),E,i=0;
+  while(i<64||E[E.length-1]>i-32){
+    const one=cat(pw,K,udata),K1=new Uint8Array(one.length*64);for(let j=0;j<64;j++)K1.set(one,j*one.length);
+    E=await cbcEnc(K.subarray(0,16),K.subarray(16,32),K1);
+    let sum=0;for(let j=0;j<16;j++)sum+=E[j];
+    K=await sha(['SHA-256','SHA-384','SHA-512'][sum%3],E);i++;
+  }
+  return K.subarray(0,32);
+}
 return async function decryptPdf(bytes,password){
   const head=toStr(bytes.subarray(0,Math.min(bytes.length,8192))),tail=toStr(bytes.subarray(Math.max(0,bytes.length-8192)));
   const em=/\/Encrypt\s+(\d+)\s+(\d+)\s+R/.exec(head)||/\/Encrypt\s+(\d+)\s+(\d+)\s+R/.exec(tail);
@@ -2422,26 +2450,35 @@ return async function decryptPdf(bytes,password){
   const ed=s.slice(eo.index,s.indexOf('endobj',eo.index));
   const num=(re,d)=>{const m=re.exec(ed);return m?+m[1]:d};
   const R=num(/\/R\s+(\d+)/,2),V=num(/\/V\s+(\d+)/,0),P=num(/\/P\s+(-?\d+)/,0);
-  if(R>4||V>4)throw new Error('unsupported encryption (revision '+R+')');
+  if(R>6||V>5)throw new Error('unsupported encryption (revision '+R+')');
   const lens=[...ed.matchAll(/\/Length\s+(\d+)/g)].map(m=>+m[1]),keyLen=R===2?5:Math.min(16,Math.max(5,(lens.length?Math.max(...lens):40)/8|0));
   const aes=R===4&&/\/CFM\s*\/AESV2/.test(ed);
   const encMeta=!/\/EncryptMetadata\s+false/.test(ed);
   const oi=ed.search(/\/O\s*[(<]/),ui=ed.search(/\/U\s*[(<]/);
   const O=readStr(ed,oi+2),U=readStr(ed,ui+2);
   const idm=/\/ID\s*\[/.exec(head)||/\/ID\s*\[/.exec(tail),ID0=idm?readStr(idm.input,idm.index+idm[0].length)||new Uint8Array(0):new Uint8Array(0);
+  let key,objKey,dec;
+  if(R>=5){
+    const ue=ed.search(/\/UE\s*[(<]/),UE=readStr(ed,ue+3),pw8=new TextEncoder().encode(password||'').subarray(0,127),H=(salt,ud)=>R===5?sha('SHA-256',cat(pw8,salt,ud)):hash2B(pw8,salt,ud),none=new Uint8Array(0);
+    const hv=await H(U.subarray(32,40),none);
+    if(!hv.every((b,i)=>b===U[i]))throw new Error('this PDF needs a password to edit');
+    const fk=await cbcDecRaw(await H(U.subarray(40,48),none),new Uint8Array(16),UE.subarray(0,32));
+    dec=async(n,g,d)=>aesDec(fk,d);
+  }else{
   const pwb=toBytes(password||'').subarray(0,32),pw=cat(pwb,PAD).subarray(0,32);
   const p=new Uint8Array(4);new DataView(p.buffer).setInt32(0,P,true);
   let h=md5(cat(pw,O.subarray(0,32),p,ID0,(R>=4&&!encMeta)?Uint8Array.of(255,255,255,255):new Uint8Array(0)));
   if(R>=3)for(let i=0;i<50;i++)h=md5(h.subarray(0,keyLen));
-  const key=h.slice(0,keyLen);
+  key=h.slice(0,keyLen);
   // check the password really works before touching anything
   let chk;
   if(R===2)chk=rc4(key,PAD);
   else{chk=rc4(key,md5(cat(PAD,ID0)));for(let i=1;i<=19;i++)chk=rc4(key.map(b=>b^i),chk)}
   const ok=R===2?chk.every((b,i)=>b===U[i]):chk.subarray(0,16).every((b,i)=>b===U[i]);
   if(!ok)throw new Error('this PDF needs a password to edit');
-  const objKey=(n,g)=>md5(cat(key,Uint8Array.of(n&255,(n>>8)&255,(n>>16)&255,g&255,(g>>8)&255),aes?Uint8Array.of(0x73,0x41,0x6c,0x54):new Uint8Array(0))).subarray(0,Math.min(keyLen+5,16));
-  const dec=async(n,g,d)=>aes?aesDec(objKey(n,g),d):rc4(objKey(n,g),d);
+  objKey=(n,g)=>md5(cat(key,Uint8Array.of(n&255,(n>>8)&255,(n>>16)&255,g&255,(g>>8)&255),aes?Uint8Array.of(0x73,0x41,0x6c,0x54):new Uint8Array(0))).subarray(0,Math.min(keyLen+5,16));
+  dec=async(n,g,d)=>aes?aesDec(objKey(n,g),d):rc4(objKey(n,g),d);
+  }
   // pass 1 (on the raw file): decrypt the object streams so the library can read what is inside them
   const re=/(\d+)\s+(\d+)\s+obj\b/g,direct=new Set(),pieces=[];let last=0,mm;
   while((mm=re.exec(s))){
