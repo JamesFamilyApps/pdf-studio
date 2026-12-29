@@ -311,7 +311,11 @@ body.dragging,body.dragging *{user-select:none!important}
     </div></div>
     <div class="menu"><button class="mt">Sign</button><div class="mi">
       <button data-tool="select" data-need data-i="cursor">Fill in form fields</button>
-      <button data-tool="sign" data-need data-i="sign">Add your signature…</button>
+      <button data-tool="sign" data-need data-i="sign">Add a new signature…</button>
+      <hr>
+      <div id="sigMenuList"></div>
+      <button data-act="sigmgr" data-i="sign">Manage my signatures…</button>
+      <hr>
       <button data-click="#bDate" data-need data-i="cal">Add today's date</button>
       <button data-tool="text" data-need data-i="textbox">Add text</button>
     </div></div>
@@ -405,7 +409,7 @@ body.dragging,body.dragging *{user-select:none!important}
     <details open><summary>Fill &amp; Sign</summary><div class="tgrid">
       <button class="tb2" data-tool="select" data-i="cursor">Fill forms</button>
       <button class="tb2" data-tool="sign" data-i="sign">Sign</button>
-    </div></details>
+    </div><div class="sigstrip" id="sigStrip"></div></details>
     <details open><summary>Comment</summary><div class="tgrid">
       <button class="tb2" data-tool="hl" data-i="hl">Highlight</button>
       <button class="tb2" data-tool="ul" data-i="underline">Underline</button>
@@ -514,7 +518,7 @@ body.dragging,body.dragging *{user-select:none!important}
     </div>
     <div class="saved" id="savedSigs"></div>
     <div class="row" style="justify-content:flex-end;margin-top:16px">
-      <label style="margin-right:auto"><input type="checkbox" id="sigSave" checked> Remember on this device</label>
+      <label style="margin-right:auto;display:flex;gap:8px;align-items:center"><input type="checkbox" id="sigSave" checked> Keep it in My signatures <input id="sigName" placeholder="Name, e.g. Initials" maxlength="40" style="width:150px"></label>
       <button class="bd" id="sigCancel">Cancel</button>
       <button id="sigUse" class="primary">Place signature</button>
     </div>
@@ -1492,10 +1496,10 @@ async function savePdf(pages,name,saveAs){
 const sigDlg=$('#sigDlg'),sigCv=$('#sigCv'),sctx=sigCv.getContext('2d');
 let sigMode='draw',drawn=false,upImg=null;
 function sigStore(){try{return JSON.parse(localStorage.getItem('pdfstudio.sigs')||'[]')}catch(e){return[]}}
-function sigStoreSet(a){try{localStorage.setItem('pdfstudio.sigs',JSON.stringify(a.slice(0,8)))}catch(e){}}
+function sigStoreSet(a){try{localStorage.setItem('pdfstudio.sigs',JSON.stringify(a.slice(0,30)))}catch(e){}}
 function renderSaved(){
   const box=$('#savedSigs'),list=sigStore();box.innerHTML='';
-  if(list.length){const l=document.createElement('div');l.style.cssText='width:100%;color:var(--muted);font-size:12px';l.textContent='Saved on this device — click to use:';box.appendChild(l)}
+  if(list.length){const l=document.createElement('div');l.style.cssText='width:100%;color:var(--muted);font-size:12px';l.textContent='My signatures — click to use:';box.appendChild(l)}
   list.forEach((s,i)=>{const d=document.createElement('div');d.className='s';const im=new Image();im.src=s.data;const x=document.createElement('b');x.textContent='×';d.append(im,x);
     d.onclick=ev=>{if(ev.target===x){const l=sigStore();l.splice(i,1);sigStoreSet(l);renderSaved();return}usePending(s);sigDlg.close()};box.appendChild(d)});
 }
@@ -1544,7 +1548,7 @@ $('#sigUse').onclick=()=>{
   const c=sigMode==='draw'?sigCv:sigMode==='type'?$('#typeCv'):$('#upCv');
   if(sigMode==='draw'&&!drawn)return toast('Please sign in the box first');
   const s=cropCanvas(c);if(!s)return toast('Nothing to place yet');
-  if($('#sigSave').checked){const l=sigStore();l.unshift(s);sigStoreSet(l)}
+  if($('#sigSave').checked){const l=sigStore();l.unshift({...s,name:($('#sigName').value||'').trim()||'Signature'});sigStoreSet(l)}
   usePending(s);sigDlg.close();
 };
 $('#sigCancel').onclick=()=>sigDlg.close();
@@ -2819,6 +2823,90 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&qt.classList.contai
 Object.assign(ACTS,{quick:showQuick,startscreen:()=>{localStorage.removeItem(PREF);showLaunch()}});
 let pref='';try{pref=localStorage.getItem(PREF)||''}catch(e){}
 if(!S.pages.length){if(pref==='quick')showQuick();else if(pref!=='editor')launch.classList.add('show')}
+})();
+/* ============================================================ saved signatures: one-click placing, manager, backup and restore */
+(()=>{
+const E=id=>document.getElementById(id);
+const mgr=document.createElement('dialog');mgr.id='sigMgr';
+mgr.innerHTML=`<div class="dlg"><h2>My signatures</h2>
+<p style="margin:0 0 10px;color:var(--muted);font-size:12.5px">Kept on this device, ready to place with one click from the <b>Sign</b> menu or the Tools panel. Anyone using this computer account can use them.</p>
+<div id="sgList"></div>
+<div class="row" style="gap:8px;margin-top:14px;flex-wrap:wrap"><button class="primary" id="sgAdd">Add a signature…</button><button id="sgBackup">Back up to a file</button><button id="sgRestore">Restore from a file</button><input type="file" id="sgFile" accept="application/json,.json" hidden></div>
+<div class="row" style="justify-content:flex-end;margin-top:14px"><button id="sgClose">Close</button></div></div>`;
+document.body.appendChild(mgr);
+const st=document.createElement('style');
+st.textContent=`#sigMgr{width:min(560px,94vw)}
+.sgrow{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid var(--line)}
+.sgrow .th{background:#fff;border:1px solid var(--line);border-radius:7px;padding:3px;height:48px;width:120px;display:grid;place-items:center}
+.sgrow .th{overflow:hidden}.sgrow .th img{width:100%;height:100%;object-fit:contain}
+.sgrow input{flex:1;min-width:0}
+.sgempty{padding:22px;text-align:center;color:var(--muted)}
+.sigstrip{display:flex;gap:6px;flex-wrap:wrap;padding:0 12px 12px}
+.sigstrip .chip{background:#fff;border:1px solid var(--line);border-radius:7px;padding:3px;height:34px;cursor:pointer}
+.sigstrip .chip:hover{border-color:var(--accent)}.sigstrip .chip img{height:100%;display:block}
+.sigstrip .more{font-size:12px;color:var(--muted);align-self:center;cursor:pointer;background:none;border:0;padding:0 4px}
+#sigMenuList button img{height:24px;background:#fff;border:1px solid var(--line);border-radius:4px;padding:1px 3px;margin-right:8px;vertical-align:middle}
+#sigMenuList .none{padding:6px 14px;color:var(--muted);font-size:12px}`;
+document.head.appendChild(st);
+
+const list=()=>sigStore();
+function place(s){
+  if(!S.pages.length){toast('Open a PDF first, then pick your signature');return}
+  usePending(s);toast('Click on the page where the signature should go',3500);
+}
+function renderMenu(){
+  const box=E('sigMenuList');if(!box)return;box.innerHTML='';
+  const l=list();
+  if(!l.length){box.innerHTML='<div class="none">No saved signatures yet</div>';return}
+  l.slice(0,8).forEach(s=>{
+    const b=document.createElement('button');b.innerHTML='<img alt="">'+'<span></span>';b.querySelector('img').src=s.data;b.querySelector('span').textContent=s.name||'Signature';
+    b.onclick=e=>{e.stopPropagation();closeMenus();place(s)};box.appendChild(b);
+  });
+}
+function renderStrip(){
+  const box=E('sigStrip');if(!box)return;box.innerHTML='';
+  list().slice(0,6).forEach(s=>{const c=document.createElement('div');c.className='chip';c.title=(s.name||'Signature')+' - click to place';const i=new Image();i.src=s.data;c.appendChild(i);c.onclick=()=>place(s);box.appendChild(c)});
+  const m=document.createElement('button');m.className='more';m.textContent=list().length?'Manage…':'Save a signature…';m.onclick=()=>list().length?openMgr():ACTS.sigadd();box.appendChild(m);
+}
+function renderMgr(){
+  const box=E('sgList'),l=list();box.innerHTML='';
+  if(!l.length){box.innerHTML='<div class="sgempty">Nothing saved yet. Click "Add a signature" - draw it, type it or upload a picture of it. You can save several, for example your full signature and your initials.</div>';return}
+  l.forEach((s,i)=>{
+    const r=document.createElement('div');r.className='sgrow';
+    r.innerHTML='<div class="th"><img alt=""></div><input type="text" maxlength="40" aria-label="Name"><button>Use</button><button title="Delete">✕</button>';
+    r.querySelector('img').src=s.data;const inp=r.querySelector('input');inp.value=s.name||'Signature';
+    inp.onchange=()=>{const a=list();if(a[i]){a[i].name=inp.value.trim()||'Signature';sigStoreSet(a)}};
+    const[use,del]=r.querySelectorAll('button');
+    use.onclick=()=>{mgr.close();place(s)};
+    del.onclick=()=>{if(!confirm('Delete "'+(s.name||'Signature')+'"?'))return;const a=list();a.splice(i,1);sigStoreSet(a)};
+    box.appendChild(r);
+  });
+}
+function openMgr(){renderMgr();if(!mgr.open)mgr.showModal()}
+function refresh(){renderMenu();renderStrip();if(mgr.open)renderMgr()}
+const _set=sigStoreSet;sigStoreSet=function(a){_set(a);refresh()};
+E('sgClose').onclick=()=>mgr.close();
+E('sgAdd').onclick=()=>{mgr.close();openSig()};
+E('sgBackup').onclick=()=>{
+  const l=list();if(!l.length)return toast('Nothing to back up yet');
+  const blob=new Blob([JSON.stringify({app:'pdf-studio-signatures',version:1,items:l})],{type:'application/json'});
+  const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='my-signatures.json';document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(a.href),20000);
+  toast('Saved my-signatures.json - keep it somewhere safe. Anyone with this file can use your signatures.',6000);
+};
+E('sgRestore').onclick=()=>E('sgFile').click();
+E('sgFile').onchange=async e=>{
+  const f=e.target.files[0];e.target.value='';if(!f)return;
+  try{
+    const j=JSON.parse(await f.text());if(j.app!=='pdf-studio-signatures'||!Array.isArray(j.items))throw 0;
+    const have=list(),seen=new Set(have.map(x=>x.data));let n=0;
+    for(const s of j.items){if(s&&/^data:image\/(png|jpeg);base64,/.test(s.data)&&!seen.has(s.data)){have.push({data:s.data,w:+s.w||300,h:+s.h||100,name:String(s.name||'Signature').slice(0,40)});seen.add(s.data);n++}}
+    sigStoreSet(have);toast(n?`Restored ${n} signature${n>1?'s':''}`:'Those signatures are already saved');
+  }catch(err){toast('That file is not a PDF Studio signature backup',4000)}
+};
+ACTS.sigmgr=openMgr;ACTS.sigadd=()=>openSig();
+// ask the browser to keep this data permanently (not clear it when space is low)
+try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
+refresh();
 })();
 </script>
 </body>
