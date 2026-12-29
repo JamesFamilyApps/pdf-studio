@@ -258,6 +258,9 @@ body.dragging,body.dragging *{user-select:none!important}
     <div class="menu"><button class="mt">File</button><div class="mi">
       <button data-click="#bOpen" data-i="open">Open…<kbd>Ctrl+O</kbd></button>
       <button data-click="#bSave" data-i="save" data-need>Save<kbd>Ctrl+S</kbd></button>
+      <button data-act="quick">Quick Tools home…</button>
+      <button data-act="startscreen">Start screen…</button>
+      <hr>
       <button data-act="saveas" data-i="save" data-need>Save As…<kbd>Ctrl+Shift+S</kbd></button>
       <button data-click="#bPrint" data-i="print" data-need>Print…<kbd>Ctrl+P</kbd></button>
       <hr>
@@ -291,7 +294,9 @@ body.dragging,body.dragging *{user-select:none!important}
       <hr>
       <button data-click="#bTheme" data-i="moon">Switch light / dark</button>
     </div></div>
-    <div class="menu"><button class="mt">Quick PDF Tools</button><div class="mi">
+    <div class="menu"><button class="mt">Quick Tools</button><div class="mi">
+      <button data-act="quick">Quick Tools home…</button>
+      <hr>
       <button data-act="t_compress">Compress PDF…</button>
       <button data-act="t_merge">Merge PDF…</button>
       <button data-act="t_split">Split PDF…</button>
@@ -2224,6 +2229,155 @@ flatten:{title:'Flatten to pictures (secure)',src:true,
  }}
 };
 
+/* ---------- more tools: rotate, unlock, protect, repair, scan, compare, markdown ---------- */
+const hexOf=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
+async function aesEncrypt(key,data){
+  const iv=crypto.getRandomValues(new Uint8Array(16)),k=await crypto.subtle.importKey('raw',key,'AES-CBC',false,['encrypt']);
+  const ct=new Uint8Array(await crypto.subtle.encrypt({name:'AES-CBC',iv},k,data));const o=new Uint8Array(16+ct.length);o.set(iv);o.set(ct,16);return o;
+}
+/* password-protect (AES 128-bit, the standard handler every PDF reader understands) */
+async function encryptPdf(bytes,userPw,ownerPw,allow){
+  const{md5,rc4,cat,PAD}=window.pdfCrypt;
+  const pad=s=>cat(Uint8Array.from(s,c=>c.charCodeAt(0)&255).subarray(0,32),PAD).subarray(0,32);
+  const owner=ownerPw||hexOf(crypto.getRandomValues(new Uint8Array(12)));
+  let h=md5(pad(owner));for(let i=0;i<50;i++)h=md5(h);
+  const ok=h.subarray(0,16);let O=rc4(ok,pad(userPw));for(let i=1;i<=19;i++)O=rc4(ok.map(b=>b^i),O);
+  let P=0xFFFFF0C0;if(allow.print)P|=4|2048;if(allow.copy)P|=16|512;if(allow.edit)P|=8|32|256|1024;P|=0;
+  const Pb=new Uint8Array(4);new DataView(Pb.buffer).setInt32(0,P,true);
+  const ID=crypto.getRandomValues(new Uint8Array(16));
+  let k=md5(cat(pad(userPw),O,Pb,ID));for(let i=0;i<50;i++)k=md5(k.subarray(0,16));const key=k.slice(0,16);
+  let U=rc4(key,md5(cat(PAD,ID)));for(let i=1;i<=19;i++)U=rc4(key.map(b=>b^i),U);U=cat(U,new Uint8Array(16));
+  const d=await L.PDFDocument.load(bytes,{updateMetadata:false,throwOnInvalidObject:false});
+  const isStr=o=>o instanceof L.PDFString||o instanceof L.PDFHexString;
+  const enc=async(n,g,b)=>aesEncrypt(md5(cat(key,Uint8Array.of(n&255,(n>>8)&255,(n>>16)&255,g&255,(g>>8)&255),Uint8Array.of(0x73,0x41,0x6c,0x54))).subarray(0,16),b);
+  const fix=async(o,n,g)=>{
+    if(o instanceof L.PDFDict){for(const[kk,v]of o.entries()){if(isStr(v))o.set(kk,L.PDFHexString.of(hexOf(await enc(n,g,v.asBytes()))));else await fix(v,n,g)}}
+    else if(o instanceof L.PDFArray){for(let i=0;i<o.size();i++){const v=o.get(i);if(isStr(v))o.set(i,L.PDFHexString.of(hexOf(await enc(n,g,v.asBytes()))));else await fix(v,n,g)}}
+  };
+  for(const[ref,obj]of d.context.enumerateIndirectObjects()){
+    const n=ref.objectNumber,g=ref.generationNumber;
+    if(obj instanceof L.PDFRawStream){await fix(obj.dict,n,g);obj.contents=await enc(n,g,obj.contents)}
+    else await fix(obj,n,g);
+  }
+  const ref=d.context.register(d.context.obj({Filter:'Standard',V:4,R:4,Length:128,CF:{StdCF:{AuthEvent:'DocOpen',CFM:'AESV2',Length:16}},StmF:'StdCF',StrF:'StdCF',O:L.PDFHexString.of(hexOf(O)),U:L.PDFHexString.of(hexOf(U)),P}));
+  d.context.trailerInfo.Encrypt=ref;
+  d.context.trailerInfo.ID=d.context.obj([L.PDFHexString.of(hexOf(ID)),L.PDFHexString.of(hexOf(ID))]);
+  return d.save({useObjectStreams:false,updateFieldAppearances:false});
+}
+window.encryptPdf=encryptPdf;
+const rawPdf=async fi=>{const f=fi&&fi.files[0];if(!f)throw new Error('Choose a PDF file.');return{raw:new Uint8Array(await f.arrayBuffer()),name:baseName(f.name)}};
+Object.assign(TOOLS,{
+rotate:{title:'Rotate PDF',src:true,
+ form:`<label class="tlrow">Turn <select id="tlRotA"><option value="90" selected>Clockwise 90°</option><option value="270">Anticlockwise 90°</option><option value="180">Upside down 180°</option></select></label>
+ <label class="tlrow">Pages <input type="text" id="tlRotP" placeholder="All pages  (or 1-3, 5)" class="tlwide"></label>`,
+ async run(o,prog){
+  const src=await getSrc(E('tlSrc')),doc=await loadLib(src.bytes),n=doc.getPageCount(),idx=parseRange(E('tlRotP').value,n);
+  if(!idx)throw new Error(`Enter page numbers between 1 and ${n}.`);
+  const a=+E('tlRotA').value;idx.forEach(i=>{const p=doc.getPage(i);p.setRotation(L.degrees(((p.getRotation().angle+a)%360+360)%360))});
+  return{files:[{name:src.name+'-rotated.pdf',bytes:await doc.save({useObjectStreams:true}),mime:'application/pdf'}],note:`Turned ${idx.length} page${idx.length>1?'s':''}.`};
+ }},
+unlock:{title:'Unlock PDF',
+ form:`<p class="tlnote">Removes a PDF's password or its "no editing / no printing" lock, so you get a normal, fully editable copy. You must know the password if the file asks for one to open it.</p>
+ <label class="tlrow">PDF file <input type="file" id="tlSrc" accept="application/pdf,.pdf"></label>
+ <label class="tlrow">Password <input type="password" id="tlPw" placeholder="Only if it asks to open" class="tlwide" autocomplete="off"></label>`,
+ async run(o,prog){
+  const s=await rawPdf(E('tlSrc'));let out;
+  try{out=await decryptPdf(s.raw,E('tlPw').value)}catch(e){throw new Error(/password/i.test(e.message)?'That password is not right (or the file needs one).':'This kind of lock cannot be removed here: '+e.message)}
+  if(!out)return{files:[],note:'This PDF is not locked, so there is nothing to remove.'};
+  return{files:[{name:s.name+'-unlocked.pdf',bytes:out,mime:'application/pdf'}],note:'Unlocked. This copy can be edited, printed and copied freely.'};
+ }},
+protect:{title:'Protect PDF',src:true,
+ form:`<p class="tlnote">Locks the file with a password (AES 128-bit). Keep the password safe - it cannot be recovered.</p>
+ <label class="tlrow">Password to open <input type="password" id="tlPwU" class="tlwide" autocomplete="new-password"></label>
+ <label class="tlrow">Repeat password <input type="password" id="tlPwU2" class="tlwide" autocomplete="new-password"></label>
+ <label class="tlrow"><input type="checkbox" id="tlAlP" checked> Allow printing</label>
+ <label class="tlrow"><input type="checkbox" id="tlAlC" checked> Allow copying text</label>
+ <label class="tlrow"><input type="checkbox" id="tlAlE"> Allow editing</label>`,
+ async run(o,prog){
+  const pw=E('tlPwU').value;if(!pw)throw new Error('Type a password.');if(pw!==E('tlPwU2').value)throw new Error('The two passwords do not match.');
+  const src=await getSrc(E('tlSrc')),doc=await loadLib(src.bytes);prog('Locking…');await tick();
+  const clean=await doc.save({useObjectStreams:false});
+  const out=await encryptPdf(clean,pw,'',{print:E('tlAlP').checked,copy:E('tlAlC').checked,edit:E('tlAlE').checked});
+  return{files:[{name:src.name+'-protected.pdf',bytes:out,mime:'application/pdf'}],note:'Protected. Anyone opening this file will be asked for the password.'};
+ }},
+repair:{title:'Repair PDF',
+ form:`<p class="tlnote">Tries to rescue a damaged PDF that will not open properly, by rebuilding it page by page.</p>
+ <label class="tlrow">PDF file <input type="file" id="tlSrc" accept="application/pdf,.pdf"></label>`,
+ async run(o,prog){
+  const s=await rawPdf(E('tlSrc')),raw=await(async()=>{try{return(await decryptPdf(s.raw))||s.raw}catch(e){return s.raw}})();
+  try{
+    const d=await L.PDFDocument.load(raw,{ignoreEncryption:true,throwOnInvalidObject:false,updateMetadata:false}),out=await L.PDFDocument.create();
+    (await out.copyPages(d,d.getPageIndices())).forEach(p=>out.addPage(p));
+    const bytes=await out.save({useObjectStreams:true});
+    return{files:[{name:s.name+'-repaired.pdf',bytes,mime:'application/pdf'}],note:`Rebuilt ${out.getPageCount()} pages with their text and pictures.`};
+  }catch(e){
+    prog('Rebuilding pages as pictures…');
+    try{const bytes=await rasterize(raw,150,.85,prog);return{files:[{name:s.name+'-repaired.pdf',bytes,mime:'application/pdf'}],note:'The file structure was too damaged to copy, so every page was rescued as a picture. Text is not selectable in this copy.'}}
+    catch(e2){throw new Error('This file is too damaged to recover.')}
+  }
+ }},
+compare:{title:'Compare PDF',src:true,
+ form:`<p class="tlnote">Shows what changed between two versions. Differences are marked in red on a copy of the newer file.</p>
+ <label class="tlrow">Newer file <input type="file" id="tlB" accept="application/pdf,.pdf"></label>
+ <p class="tlnote" style="margin:0">The older file is the open document, or the one you choose below.</p>`,
+ async run(o,prog){
+  const A=await getSrc(E('tlSrc')),fb=E('tlB').files[0];if(!fb)throw new Error('Choose the newer file.');
+  const braw=new Uint8Array(await fb.arrayBuffer()),B=(await(async()=>{try{return await decryptPdf(braw)}catch(e){return null}})())||braw;
+  const pa=await openPdfjs(A.bytes),pb=await openPdfjs(B),n=Math.max(pa.numPages,pb.numPages),out=await L.PDFDocument.create(),changed=[];
+  for(let i=1;i<=n;i++){
+    prog(`Page ${i} of ${n}…`);await tick();
+    const hasA=i<=pa.numPages,hasB=i<=pb.numPages;
+    const rb=hasB?await renderCanvas(pb,i,1.4):null,ra=hasA?await renderCanvas(pa,i,1.4):null;
+    const base=rb||ra,c=document.createElement('canvas');c.width=base.canvas.width;c.height=base.canvas.height;const g=c.getContext('2d');g.fillStyle='#fff';g.fillRect(0,0,c.width,c.height);
+    let diff=0;
+    if(ra&&rb){
+      const tmp=document.createElement('canvas');tmp.width=c.width;tmp.height=c.height;const tg=tmp.getContext('2d');tg.fillStyle='#fff';tg.fillRect(0,0,c.width,c.height);tg.drawImage(ra.canvas,0,0,c.width,c.height);
+      const da=tg.getImageData(0,0,c.width,c.height),db=rb.canvas.getContext('2d').getImageData(0,0,c.width,c.height),px=da.data,qx=db.data;
+      g.globalAlpha=.45;g.drawImage(rb.canvas,0,0);g.globalAlpha=1;
+      const mk=g.getImageData(0,0,c.width,c.height),m=mk.data;
+      for(let k=0;k<px.length;k+=4){if(Math.abs(px[k]-qx[k])+Math.abs(px[k+1]-qx[k+1])+Math.abs(px[k+2]-qx[k+2])>110){m[k]=230;m[k+1]=30;m[k+2]=30;diff++}}
+      g.putImageData(mk,0,0);
+    }else{g.drawImage(base.canvas,0,0);g.fillStyle='rgba(230,30,30,.18)';g.fillRect(0,0,c.width,c.height);diff=1e9}
+    if(diff>40)changed.push(i);
+    const jpg=await out.embedJpg(await u8(await toBlob(c,'image/jpeg',.85)));out.addPage([base.w,base.h]).drawImage(jpg,{x:0,y:0,width:base.w,height:base.h});
+  }
+  const msg=changed.length?`Differences found on page${changed.length>1?'s':''} ${changed.join(', ')} (of ${n}). Red marks what changed.`:`No visible differences across ${n} page${n>1?'s':''}.`;
+  return{files:[{name:'comparison.pdf',bytes:await out.save(),mime:'application/pdf'}],note:msg+(pa.numPages!==pb.numPages?` The files have different page counts (${pa.numPages} and ${pb.numPages}).`:'')};
+ }},
+markdown:{title:'PDF to Markdown',src:true,
+ form:`<p class="tlnote">Turns the text of a PDF into a Markdown (.md) file, keeping headings and bullet points. Good for notes and docs. Pictures are not included.</p>`,
+ async run(o,prog){
+  const src=await getSrc(E('tlSrc')),pdf=await openPdfjs(src.bytes),pagesOut=[],sizes={};
+  const pagesLines=[];
+  for(let i=1;i<=pdf.numPages;i++){
+    prog(`Page ${i} of ${pdf.numPages}…`);await tick();
+    const tc=await(await pdf.getPage(i)).getTextContent(),rows=[];
+    for(const it of tc.items){if(!it.str||!it.str.trim()&&!it.str)continue;const y=Math.round(it.transform[5]),h=Math.hypot(it.transform[2],it.transform[3])||it.height;
+      let r=rows.find(r=>Math.abs(r.y-y)<=2);if(!r){r={y,items:[],h:0};rows.push(r)}r.items.push({x:it.transform[4],w:it.width,s:it.str});r.h=Math.max(r.h,h)}
+    rows.sort((a,b)=>b.y-a.y);
+    const lines=rows.map(r=>{r.items.sort((a,b)=>a.x-b.x);let t='';r.items.forEach((it,k)=>{if(k){const p=r.items[k-1];t+=(it.x-(p.x+p.w)>1.5?' ':'')}t+=it.s});return{y:r.y,h:Math.round(r.h*2)/2,t:t.trim()}}).filter(l=>l.t);
+    lines.forEach(l=>sizes[l.h]=(sizes[l.h]||0)+l.t.length);pagesLines.push(lines);
+  }
+  const body=+Object.entries(sizes).sort((a,b)=>b[1]-a[1])[0]?.[0]||12;
+  for(const lines of pagesLines){
+    let md='',prevY=null,prevH=0;
+    for(const l of lines){
+      const ratio=l.h/body,gap=prevY==null?0:prevY-l.y;
+      if(prevY!=null&&gap>Math.max(prevH,l.h)*1.7)md+='\n';
+      let t=l.t;
+      if(ratio>=1.5)t='# '+t;else if(ratio>=1.25)t='## '+t;else if(ratio>=1.12)t='### '+t;
+      else if(/^[•●▪◦‣\-–]\s+/.test(t))t=t.replace(/^[•●▪◦‣\-–]\s+/,'- ');
+      md+=t+'\n';prevY=l.y;prevH=l.h;
+    }
+    pagesOut.push(md.trim());
+  }
+  const text=pagesOut.join('\n\n---\n\n')+'\n';
+  if(!text.trim())throw new Error('No text found. This PDF may be a scan (pictures of pages).');
+  return{files:[{name:src.name+'.md',bytes:new TextEncoder().encode(text),mime:'text/markdown'}],note:`Converted ${pdf.numPages} page${pdf.numPages>1?'s':''}.`};
+ }}
+});
+TOOLS.scan={...TOOLS.fromjpg,title:'Scan to PDF',scan:true,form:TOOLS.fromjpg.form.replace('Turn pictures into a PDF, one picture per page.','On a phone or tablet, "Add pictures" opens the camera so you can photograph pages. Each picture becomes a page.').replace('accept="image/*"','accept="image/*" capture="environment"')};
+
 /* ---------- pictures -> pdf pages ---------- */
 async function addImagePage(out,file,{size,margin}){
   const im=await normImage(file,3000),isPng=/^data:image\/png/.test(im.data);
@@ -2399,6 +2553,7 @@ async function histDropDraft(){const key=draftKey(),all=await histAll();for(cons
    Many official forms are encrypted only to restrict editing; they open without a password. The export library cannot read
    those, so the file is decrypted once, when opened (standard security handler, RC4 and AES-128, revisions 2-4). */
 window.decryptPdf=(()=>{
+/* (the helpers are shared with Protect PDF) */
 const L=PDFLib;
 const PAD=Uint8Array.from([0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,0x01,0x08,0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,0x64,0x53,0x69,0x7A]);
 function md5(m){
@@ -2469,6 +2624,7 @@ async function hash2B(pw,salt,udata){
   }
   return K.subarray(0,32);
 }
+window.pdfCrypt={md5,rc4,cat,PAD};
 return async function decryptPdf(bytes,password){
   const head=toStr(bytes.subarray(0,Math.min(bytes.length,8192))),tail=toStr(bytes.subarray(Math.max(0,bytes.length-8192)));
   const em=/\/Encrypt\s+(\d+)\s+(\d+)\s+R/.exec(head)||/\/Encrypt\s+(\d+)\s+(\d+)\s+R/.exec(tail);
@@ -2544,6 +2700,125 @@ return async function decryptPdf(bytes,password){
   doc.context.trailerInfo.Encrypt=undefined;doc.context.delete(L.PDFRef.of(encNum,encGen));
   return doc.save({useObjectStreams:false});
 };
+})();
+/* ============================================================ start screen + Quick Tools (one tile per tool) */
+(()=>{
+const E=id=>document.getElementById(id);
+const PREF='pdfstudio.start';
+const WHY={
+ office:'Converting to or from Word, Excel and PowerPoint needs an online conversion service, so it is not built into PDF Studio (which keeps your files on your own device).',
+ ai:'This needs an AI service connected to PDF Studio, which has not been set up.',
+ other:'This is not available in PDF Studio yet.'
+};
+/* kind: tool = opens a Quick Tool, editor = opens the full editor with a tool ready, na = not available */
+const TILES=[
+ {n:'Merge PDF',d:'Combine PDFs in the order you want with the easiest PDF merger available.',c:'#e5705a',g:'⇲',k:'tool',t:'merge'},
+ {n:'Split PDF',d:'Separate one page or a whole set for easy conversion into independent PDF files.',c:'#e5705a',g:'⇱',k:'tool',t:'split'},
+ {n:'Compress PDF',d:'Reduce file size while optimizing for maximal PDF quality.',c:'#8cb04a',g:'⤡',k:'tool',t:'compress'},
+ {n:'PDF to Word',d:'Easily convert your PDF files into easy to edit DOC and DOCX documents.',c:'#4f6bd0',g:'W',k:'na',why:'office'},
+ {n:'PDF to PowerPoint',d:'Turn your PDF files into easy to edit PPT and PPTX slideshows.',c:'#e5705a',g:'P',k:'na',why:'office'},
+ {n:'PDF to Excel',d:'Pull data straight from PDFs into Excel spreadsheets in a few short seconds.',c:'#4f9a5e',g:'X',k:'na',why:'office'},
+ {n:'Word to PDF',d:'Make DOC and DOCX files easy to read by converting them to PDF.',c:'#4f6bd0',g:'W',k:'na',why:'office'},
+ {n:'PowerPoint to PDF',d:'Make PPT and PPTX slideshows easy to view by converting them to PDF.',c:'#e5705a',g:'P',k:'na',why:'office'},
+ {n:'Excel to PDF',d:'Make EXCEL spreadsheets easy to read by converting them to PDF.',c:'#4f9a5e',g:'X',k:'na',why:'office'},
+ {n:'Edit PDF',d:'Add text, images, shapes or freehand annotations to a PDF document. Edit the size, font, and color of the added content.',c:'#9b5c9b',g:'✎',k:'editor',tool:'edittext'},
+ {n:'PDF to JPG',d:'Convert each PDF page into a JPG or extract all images contained in a PDF.',c:'#d5b83f',g:'▣',k:'tool',t:'topics'},
+ {n:'JPG to PDF',d:'Convert JPG images to PDF in seconds. Easily adjust orientation and margins.',c:'#d5b83f',g:'▤',k:'tool',t:'fromjpg'},
+ {n:'Sign PDF',d:'Sign yourself or request electronic signatures from others.',c:'#4a63a8',g:'✍',k:'editor',tool:'sign'},
+ {n:'Watermark',d:'Stamp an image or text over your PDF in seconds. Choose the typography, transparency and position.',c:'#9b5c9b',g:'◈',k:'tool',t:'watermark'},
+ {n:'Rotate PDF',d:'Rotate your PDFs the way you need them. You can even rotate multiple pages at once.',c:'#9b5c9b',g:'↻',k:'tool',t:'rotate'},
+ {n:'HTML to PDF',d:'Convert webpages in HTML to PDF. Copy and paste the URL of the page you want and convert it to PDF with a click.',c:'#d5b83f',g:'</>',k:'na',why:'other',note:'Web pages cannot be fetched from inside the browser for security reasons, so this needs an online service.'},
+ {n:'Unlock PDF',d:'Remove PDF password security, giving you the freedom to use your PDFs as you want.',c:'#4a63a8',g:'🔓',k:'tool',t:'unlock'},
+ {n:'Protect PDF',d:'Protect PDF files with a password. Encrypt PDF documents to prevent unauthorized access.',c:'#4a63a8',g:'🛡',k:'tool',t:'protect'},
+ {n:'Organize PDF',d:'Sort pages of your PDF file however you like. Delete PDF pages or add PDF pages to your document at your convenience.',c:'#e5705a',g:'⇅',k:'editor',tool:'select',tip:'Use the page thumbnails on the left: drag to reorder, right-click a page to delete, rotate, extract or insert.'},
+ {n:'PDF to PDF/A',d:'Transform your PDF to PDF/A, the ISO-standardized version of PDF for long-term archiving.',c:'#4f6bd0',g:'A',k:'na',why:'other',note:'True PDF/A conversion needs specialist validation software.'},
+ {n:'Repair PDF',d:'Repair a damaged PDF and recover data from corrupt PDF. Fix PDF files with our Repair tool.',c:'#8cb04a',g:'🔧',k:'tool',t:'repair'},
+ {n:'Page numbers',d:'Add page numbers into PDFs with ease. Choose your positions, dimensions, typography.',c:'#9b5c9b',g:'#',k:'tool',t:'numbers'},
+ {n:'Scan to PDF',d:'Capture document scans from your mobile device and send them instantly to your browser.',c:'#e5705a',g:'⎙',k:'tool',t:'scan'},
+ {n:'OCR PDF',d:'Easily convert scanned PDF into searchable and selectable documents.',c:'#8cb04a',g:'Aa',k:'na',why:'other',note:'Reading text from scanned pages needs a large text-recognition engine that has not been added yet.'},
+ {n:'Compare PDF',d:'Show a side-by-side document comparison and easily spot changes between different file versions.',c:'#4a63a8',g:'⇄',k:'tool',t:'compare'},
+ {n:'Redact PDF',d:'Redact text and graphics to permanently remove sensitive information from a PDF.',c:'#4a63a8',g:'▬',k:'editor',tool:'rect',tip:'Draw black rectangles over what you want to hide. Then choose Quick Tools > Flatten / redact to pictures, which removes what is underneath for good.'},
+ {n:'Crop PDF',d:'Crop margins of PDF documents or select specific areas, then apply the changes to one page or the whole document.',c:'#9b5c9b',g:'⌗',k:'tool',t:'crop'},
+ {n:'PDF Forms',d:'Detect form fields automatically, create interactive fillable PDFs, or fill PDF forms yourself.',c:'#9b5c9b',g:'Ab',k:'editor',tool:'select',tip:'Click the blue form fields to type into them. Locked forms are unlocked for you automatically.'},
+ {n:'AI Summarizer',d:'Quickly generate concise summaries from articles, paragraphs, and essays, providing clear and precise key points in seconds.',c:'#6a4fd0',g:'✦',k:'na',why:'ai',nw:1},
+ {n:'Translate PDF',d:'Easily translate PDF files powered by AI. Keep fonts, layout, and formatting perfectly intact.',c:'#6a4fd0',g:'文',k:'na',why:'ai',nw:1},
+ {n:'PDF to Markdown',d:'Easily turn PDFs into Markdown files. Perfect for notes, docs, and LLMs. Headings, lists, and links preserved.',c:'#6a4fd0',g:'{#}',k:'tool',t:'markdown',nw:1},
+];
+const css=document.createElement('style');
+css.textContent=`#launch,#qt{position:fixed;inset:0;z-index:200;background:var(--bg);color:var(--text);display:none;overflow:auto}
+#launch.show,#qt.show{display:block}
+#launch .lbox{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 20px;text-align:center}
+#launch .brand{display:flex;align-items:center;gap:12px;font-size:26px;font-weight:700;margin-bottom:6px}
+#launch .brand i{width:40px;height:40px;border-radius:10px;background:var(--brand);color:#fff;display:grid;place-items:center;font-style:normal;font-size:15px;font-weight:700}
+#launch h1{margin:18px 0 22px;font-size:20px;font-weight:600}
+#launch .lcards{display:flex;gap:20px;flex-wrap:wrap;justify-content:center}
+#launch .lc{white-space:normal;width:290px;padding:28px 22px;background:var(--panel);border:2px solid var(--line);border-radius:16px;cursor:pointer;text-align:center;font:inherit;color:inherit;display:block;box-shadow:var(--shadow)}
+#launch .lc:hover,#launch .lc:focus-visible{border-color:var(--accent);outline:0}
+#launch .lc .gi{width:60px;height:60px;border-radius:14px;margin:0 auto 14px;display:grid;place-items:center;font-size:28px;color:#fff}
+#launch .lc b{display:block;font-size:18px;margin-bottom:6px}
+#launch .lc span{color:var(--muted);font-size:13px;line-height:1.4;display:block}
+#launch label{margin-top:24px;color:var(--muted);display:flex;gap:8px;align-items:center;cursor:pointer}
+#qt .qh{position:sticky;top:0;z-index:2;background:var(--panel);border-bottom:1px solid var(--line);display:flex;align-items:center;gap:14px;padding:12px 24px;flex-wrap:wrap}
+#qt .qh .brand{font-weight:700;font-size:18px;display:flex;align-items:center;gap:10px}
+#qt .qh .brand i{width:30px;height:30px;border-radius:8px;background:var(--brand);color:#fff;display:grid;place-items:center;font-style:normal;font-size:12px}
+#qt .qh .sp{flex:1}
+#qt .qh input{min-width:200px}
+#qt .qb{max-width:1280px;margin:0 auto;padding:26px 24px 60px}
+#qt .qb h1{margin:0 0 4px;font-size:26px}#qt .qb p.sub{margin:0 0 22px;color:var(--muted)}
+#qt .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(235px,1fr));gap:16px}
+#qt .tile{white-space:normal;position:relative;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 20px 18px;cursor:pointer;font:inherit;color:inherit;min-height:190px;display:block}
+#qt .tile:hover,#qt .tile:focus-visible{border-color:var(--accent);box-shadow:var(--shadow);outline:0}
+#qt .tile .gi{width:48px;height:48px;border-radius:11px;display:grid;place-items:center;color:#fff;font-size:21px;margin-bottom:14px}
+#qt .tile b{display:block;font-size:17px;margin-bottom:6px}
+#qt .tile span.d{color:var(--muted);font-size:12.5px;line-height:1.45;display:block}
+#qt .tile.na{opacity:.62}
+#qt .tile .bd2{position:absolute;top:12px;right:12px;font-size:11px;font-weight:600;border-radius:9px;padding:2px 9px;background:var(--panel2);color:var(--muted)}
+#qt .tile .bd2.nw{background:var(--accent-soft);color:var(--accent)}
+#qt .none{color:var(--muted);padding:30px 0}
+#naDlg{width:min(460px,92vw)}`;
+document.head.appendChild(css);
+const launch=document.createElement('div');launch.id='launch';
+launch.innerHTML=`<div class="lbox"><div class="brand"><i>PDF</i> PDF Studio</div><h1>What would you like to do?</h1>
+<div class="lcards"><button class="lc" id="lcQuick"><div class="gi" style="background:#e5705a">▦</div><b>Quick Tools</b><span>One-click tools: compress, merge, split, convert, protect, watermark and more.</span></button>
+<button class="lc" id="lcEdit"><div class="gi" style="background:var(--brand)">✎</div><b>Full PDF Editor</b><span>Open a PDF to edit text, fill forms, sign, highlight, draw and manage pages.</span></button></div>
+<label><input type="checkbox" id="lcRem"> Remember my choice (you can switch any time from the File menu)</label></div>`;
+const qt=document.createElement('div');qt.id='qt';
+qt.innerHTML=`<div class="qh"><div class="brand"><i>PDF</i> PDF Studio · Quick Tools</div><div class="sp"></div><input type="search" id="qtQ" placeholder="Find a tool"><button class="primary" id="qtEdit">Open Full PDF Editor</button></div>
+<div class="qb"><h1>Quick Tools</h1><p class="sub">Pick a tool, choose your file, done. Everything happens on your device - your files are never uploaded.</p><div class="grid" id="qtGrid"></div><div class="none" id="qtNone" hidden>No tools match.</div></div>`;
+const na=document.createElement('dialog');na.id='naDlg';
+na.innerHTML=`<div class="dlg"><h2 id="naT"></h2><p id="naP" style="margin:0;line-height:1.5"></p><div class="row" style="justify-content:flex-end;margin-top:16px"><button class="primary" onclick="this.closest('dialog').close()">OK</button></div></div>`;
+document.body.append(launch,qt,na);
+
+const hide=()=>{launch.classList.remove('show');qt.classList.remove('show')};
+function showQuick(){launch.classList.remove('show');qt.classList.add('show');E('qtQ').value='';draw()}
+function showEditor(){hide()}
+function showLaunch(){qt.classList.remove('show');launch.classList.add('show')}
+function draw(){
+  const q=E('qtQ').value.toLowerCase().trim(),g=E('qtGrid');g.innerHTML='';let c=0;
+  for(const t of TILES){
+    if(q&&!(t.n+' '+t.d).toLowerCase().includes(q))continue;c++;
+    const b=document.createElement('button');b.className='tile'+(t.k==='na'?' na':'');
+    b.innerHTML=`<div class="gi" style="background:${t.c}">${t.g}</div><b>${t.n}</b><span class="d">${t.d}</span>`+(t.k==='na'?'<span class="bd2">Not available</span>':t.nw?'<span class="bd2 nw">New</span>':'');
+    b.onclick=()=>run(t);g.appendChild(b);
+  }
+  E('qtNone').hidden=!!c;
+}
+function run(t){
+  if(t.k==='tool'){ACTS['t_'+t.t]();return}
+  if(t.k==='na'){E('naT').textContent=t.n;E('naP').textContent=(t.note||WHY[t.why])+' '+(t.why==='office'?'Tip: Microsoft Word, Excel and PowerPoint can save and open PDFs themselves (File > Save As > PDF).':'');na.showModal();return}
+  // open the full editor with a tool ready
+  window.__afterOpen={tool:t.tool,tip:t.tip};
+  if(S.pages.length){hide();finish()}else E('fOpen').click();
+}
+function finish(){const a=window.__afterOpen;window.__afterOpen=null;if(!a)return;try{setTool(a.tool)}catch(e){}if(a.tip)toast(a.tip,7000)}
+const _of=openFiles;openFiles=async function(f){hide();const r=await _of(f);if(window.__afterOpen&&S.pages.length)finish();return r};
+E('lcQuick').onclick=()=>{if(E('lcRem').checked)localStorage.setItem(PREF,'quick');showQuick()};
+E('lcEdit').onclick=()=>{if(E('lcRem').checked)localStorage.setItem(PREF,'editor');showEditor()};
+E('qtEdit').onclick=showEditor;E('qtQ').addEventListener('input',draw);
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&qt.classList.contains('show')&&!document.querySelector('dialog[open]'))showEditor()});
+Object.assign(ACTS,{quick:showQuick,startscreen:()=>{localStorage.removeItem(PREF);showLaunch()}});
+let pref='';try{pref=localStorage.getItem(PREF)||''}catch(e){}
+if(!S.pages.length){if(pref==='quick')showQuick();else if(pref!=='editor')launch.classList.add('show')}
 })();
 </script>
 </body>
