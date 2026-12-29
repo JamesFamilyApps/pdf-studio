@@ -251,6 +251,26 @@ body.dragging,body.dragging *{user-select:none!important}
 </style>
 </head>
 <body data-tool="select">
+<style id="launchEarly">#launch{position:fixed;inset:0;z-index:200;background:var(--bg);color:var(--text);display:none;overflow:auto}
+#launch.show,#qt.show{display:block}
+#launch .lbox{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 20px;text-align:center}
+#launch .brand{display:flex;align-items:center;gap:12px;font-size:26px;font-weight:700;margin-bottom:6px}
+#launch .brand i{width:40px;height:40px;border-radius:10px;background:var(--brand);color:#fff;display:grid;place-items:center;font-style:normal;font-size:15px;font-weight:700}
+#launch h1{margin:18px 0 22px;font-size:20px;font-weight:600}
+#launch .lcards{display:flex;gap:20px;flex-wrap:wrap;justify-content:center}
+#launch .lc{white-space:normal;width:290px;padding:28px 22px;background:var(--panel);border:2px solid var(--line);border-radius:16px;cursor:pointer;text-align:center;font:inherit;color:inherit;display:block;box-shadow:var(--shadow)}
+#launch .lc:hover,#launch .lc:focus-visible{border-color:var(--accent);outline:0}
+#launch .lc .gi{width:60px;height:60px;border-radius:14px;margin:0 auto 14px;display:grid;place-items:center;font-size:28px;color:#fff}
+#launch .lc b{display:block;font-size:18px;margin-bottom:6px}
+#launch .lc span{color:var(--muted);font-size:13px;line-height:1.4;display:block}
+#launch label{margin-top:24px;color:var(--muted);display:flex;gap:8px;align-items:center;cursor:pointer}
+#launch.boot .lbox{visibility:hidden}</style>
+<div id="launch"><div class="lbox"><div class="brand"><i>PDF</i> PDF Studio</div><h1>What would you like to do?</h1>
+<div class="lcards"><button class="lc" id="lcQuick"><div class="gi" style="background:#e5705a">▦</div><b>Quick Tools</b><span>One-click tools: compress, merge, split, convert, protect, watermark and more.</span></button>
+<button class="lc" id="lcEdit"><div class="gi" style="background:var(--brand)">✎</div><b>Full PDF Editor</b><span>Open a PDF to edit text, fill forms, sign, highlight, draw and manage pages.</span></button></div>
+<label><input type="checkbox" id="lcRem"> Remember my choice (you can switch any time from the File menu)</label></div></div>
+<script>(function(){var p='';try{p=localStorage.getItem('pdfstudio.start')||''}catch(e){}var l=document.getElementById('launch');if(p!=='editor')l.className='show'+(p==='quick'?' boot':'')})()</script>
+
 
 <header id="menubar">
   <div class="logo"><i data-i="file"></i>PDF Studio</div>
@@ -2782,8 +2802,8 @@ css.textContent=`#launch,#qt{position:fixed;inset:0;z-index:200;background:var(-
 #qt .none{color:var(--muted);padding:30px 0}
 #naDlg{width:min(460px,92vw)}`;
 document.head.appendChild(css);
-const launch=document.createElement('div');launch.id='launch';
-launch.innerHTML=`<div class="lbox"><div class="brand"><i>PDF</i> PDF Studio</div><h1>What would you like to do?</h1>
+const launch=document.getElementById('launch')||Object.assign(document.createElement('div'),{id:'launch'});
+if(!launch.firstChild)launch.innerHTML=`<div class="lbox"><div class="brand"><i>PDF</i> PDF Studio</div><h1>What would you like to do?</h1>
 <div class="lcards"><button class="lc" id="lcQuick"><div class="gi" style="background:#e5705a">▦</div><b>Quick Tools</b><span>One-click tools: compress, merge, split, convert, protect, watermark and more.</span></button>
 <button class="lc" id="lcEdit"><div class="gi" style="background:var(--brand)">✎</div><b>Full PDF Editor</b><span>Open a PDF to edit text, fill forms, sign, highlight, draw and manage pages.</span></button></div>
 <label><input type="checkbox" id="lcRem"> Remember my choice (you can switch any time from the File menu)</label></div>`;
@@ -2792,10 +2812,10 @@ qt.innerHTML=`<div class="qh"><div class="brand"><i>PDF</i> PDF Studio · Quick 
 <div class="qb"><h1>Quick Tools</h1><p class="sub">Pick a tool, choose your file, done. Everything happens on your device - your files are never uploaded.</p><div class="grid" id="qtGrid"></div><div class="none" id="qtNone" hidden>No tools match.</div></div>`;
 const na=document.createElement('dialog');na.id='naDlg';
 na.innerHTML=`<div class="dlg"><h2 id="naT"></h2><p id="naP" style="margin:0;line-height:1.5"></p><div class="row" style="justify-content:flex-end;margin-top:16px"><button class="primary" onclick="this.closest('dialog').close()">OK</button></div></div>`;
-document.body.append(launch,qt,na);
+document.body.append(qt,na);if(!launch.parentNode)document.body.append(launch);
 
-const hide=()=>{launch.classList.remove('show');qt.classList.remove('show')};
-function showQuick(){launch.classList.remove('show');qt.classList.add('show');E('qtQ').value='';draw()}
+const hide=()=>{launch.classList.remove('show','boot');qt.classList.remove('show')};
+function showQuick(){launch.classList.remove('show','boot');qt.classList.add('show');E('qtQ').value='';draw()}
 function showEditor(){hide()}
 function showLaunch(){qt.classList.remove('show');launch.classList.add('show')}
 function draw(){
