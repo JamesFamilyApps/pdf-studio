@@ -2908,6 +2908,34 @@ ACTS.sigmgr=openMgr;ACTS.sigadd=()=>openSig();
 try{navigator.storage&&navigator.storage.persist&&navigator.storage.persist()}catch(e){}
 refresh();
 })();
+/* ============================================================ placing a signature / picture: it follows the pointer so you see exactly where it will land */
+(()=>{
+const g=document.createElement('img');g.id='placeGhost';g.alt='';g.draggable=false;document.body.appendChild(g);
+const st=document.createElement('style');
+st.textContent=`#placeGhost{position:fixed;left:0;top:0;display:none;pointer-events:none;z-index:150;opacity:.8;filter:drop-shadow(0 2px 5px rgba(0,0,0,.35));outline:1px dashed var(--accent);outline-offset:2px;background:rgba(255,255,255,.35)}
+body.ghostOn #view,body.ghostOn .page,body.ghostOn .page *{cursor:none!important}`;
+document.head.appendChild(st);
+let src=null;
+function off(){g.style.display='none';document.body.classList.remove('ghostOn')}
+function move(e){
+  const im=S.pending;
+  if(S.tool!=='place'||!im){off();return}
+  const view=document.getElementById('view'),r=view.getBoundingClientRect();
+  if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom){off();return}
+  if(src!==im.data){g.src=im.data;src=im.data}
+  const pe=e.target&&e.target.closest&&e.target.closest('.page'),p=pe&&pe._p;
+  const wPts=Math.min(im.w0,(p?p.w:Infinity)*.4),w=wPts*S.scale,h=w*im.h/im.w;
+  g.style.width=w+'px';g.style.height=h+'px';
+  g.style.transform=`translate(${e.clientX-w/2}px,${e.clientY-h/2}px)`;
+  g.style.display='block';document.body.classList.add('ghostOn');
+}
+document.addEventListener('pointermove',move,true);
+document.addEventListener('pointerdown',e=>{if(S.tool==='place')move(e)},true);
+document.addEventListener('pointerup',()=>setTimeout(()=>{if(S.tool!=='place'||!S.pending)off()},0),true);
+document.addEventListener('keydown',e=>{if(e.key==='Escape')off()});
+document.addEventListener('mouseleave',off);
+const _st=setTool;setTool=function(t){const r=_st.apply(this,arguments);if(t!=='place')off();return r};
+})();
 </script>
 </body>
 </html>
