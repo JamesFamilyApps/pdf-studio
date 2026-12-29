@@ -1038,7 +1038,7 @@ function dragAnn(e,d,el,a,mode){
     if(Math.abs(dx)+Math.abs(dy)>.5)moved=true;
     if(mode==='move'){a.x=ox+dx;a.y=oy+dy}else{a.w=Math.max(12,ow+dx);a.h=a.w*ratio}
     place(d,a)};
-  const up=()=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);if(moved)pushHist(snap)};
+  const up=()=>{removeEventListener('pointermove',mv);removeEventListener('pointerup',up);if(moved){pushHist(snap);if(mode==='resize'&&window.sigRemember)window.sigRemember(a)}};
   addEventListener('pointermove',mv);addEventListener('pointerup',up);
 }
 function mkTextEl(el,a){
@@ -2857,12 +2857,15 @@ st.textContent=`#sigMgr{width:min(560px,94vw)}
 #savedSigs .s2 .cap button:hover{color:var(--text)}
 #sigMgr .szrow{flex:0 0 100%;display:flex;align-items:center;gap:10px;padding-left:2px;font-size:12px;color:var(--muted)}
 #sigMgr .szrow input{flex:1;min-width:0}
-#sigMgr .szrow b{font-weight:400;min-width:150px;color:var(--text)}
+#sigMgr .szrow .sznum{flex:0 0 76px;width:76px}
+#sigMgr .szrow .szunit{flex:0 0 auto;padding:3px 4px}
+#sigMgr .szrow em{font-style:normal;min-width:84px;font-size:11.5px}
 #sigMgr .szrow button{padding:1px 9px;font-size:12px}
 #sigMenuList .none{padding:6px 14px;color:var(--muted);font-size:12px}`;
 document.head.appendChild(st);
 
 const list=()=>sigStore();
+const sigUnit=()=>{try{const u=localStorage.getItem('pdfstudio.sigunit');if(u)return u}catch(e){}return /^en-US/i.test(navigator.language||'')?'in':'cm'};
 function place(s){
   if(!S.pages.length){toast('Open a PDF first, then pick your signature');return}
   usePending(s);toast('Click on the page where the signature should go',3500);
@@ -2892,13 +2895,19 @@ function renderMgr(){
     const[use,del]=r.querySelectorAll(':scope > button');
     r.style.flexWrap='wrap';
     const def=(()=>{const d=Math.round(Math.min(220,s.w/4));return d<60?160:d})(),cur=s.size||def,sz=document.createElement('div');sz.className='szrow';
-    sz.innerHTML='<span>Size</span><input type="range" min="40" max="420" step="5"><b></b><button title="Go back to the automatic size">Reset</button>';
-    const rg=sz.querySelector('input'),lab=sz.querySelector('b'),rs=sz.querySelector('button');rg.value=cur;
-    const show=v=>{lab.textContent=(v/72*2.54).toFixed(1)+' cm / '+(v/72).toFixed(1)+' in wide'+(s.size?'':' (automatic)')};show(cur);
-    rg.oninput=()=>{lab.textContent=(rg.value/72*2.54).toFixed(1)+' cm / '+(rg.value/72).toFixed(1)+' in wide';r.querySelector('.th').style.width=Math.max(60,Math.min(200,rg.value*.5))+'px'};
-    rg.onchange=()=>{const a=list();if(a[i]){a[i].size=+rg.value;sigStoreSet(a)}};
-    rs.onclick=()=>{const a=list();if(a[i]){delete a[i].size;sigStoreSet(a)}};
-    r.querySelector('.th').style.width=Math.max(60,Math.min(200,cur*.5))+'px';
+    sz.innerHTML='<span>Size</span><input type="range" min="40" max="420" step="5" aria-label="Width slider"><input type="number" class="sznum" aria-label="Width"><select class="szunit" aria-label="Unit"><option value="cm">cm</option><option value="in">in</option><option value="pt">pt</option></select><em></em><button title="Go back to the automatic size">Reset</button>';
+    const rg=sz.querySelector('input[type=range]'),num=sz.querySelector('.sznum'),un=sz.querySelector('.szunit'),note=sz.querySelector('em'),rs=sz.querySelector('button');
+    const F={cm:72/2.54,in:72,pt:1},STEP={cm:.1,in:.05,pt:1},DEC={cm:1,in:2,pt:0};
+    un.value=sigUnit();rg.value=cur;
+    const toU=pt=>(pt/F[un.value]).toFixed(DEC[un.value]);
+    const sync=pt=>{num.value=toU(pt);num.step=STEP[un.value];rg.value=Math.max(40,Math.min(420,pt));r.querySelector('.th').style.width=Math.max(60,Math.min(200,pt*.5))+'px';note.textContent=s.size?'':'automatic size'};
+    sync(cur);
+    const commit=pt=>{pt=Math.round(Math.max(20,Math.min(1000,pt)));const l=list();if(l[i]){l[i].size=pt;sigStoreSet(l)}};
+    rg.oninput=()=>sync(+rg.value);rg.onchange=()=>commit(+rg.value);
+    num.onchange=()=>{const v=parseFloat(num.value);if(!(v>0)){sync(s.size||def);return}commit(v*F[un.value])};
+    num.onkeydown=e=>{if(e.key==='Enter')num.blur()};num.onfocus=()=>num.select();
+    un.onchange=()=>{try{localStorage.setItem('pdfstudio.sigunit',un.value)}catch(e){}sync(s.size||def)};
+    rs.onclick=()=>{const l=list();if(l[i]){delete l[i].size;sigStoreSet(l)}};
     r.appendChild(sz);
     use.onclick=()=>{mgr.close();place(s)};
     del.onclick=()=>{if(!confirm('Delete "'+(s.name||'Signature')+'"?'))return;const a=list();a.splice(i,1);sigStoreSet(a)};
@@ -2939,6 +2948,10 @@ E('sgFile').onchange=async e=>{
     for(const s of j.items){if(s&&/^data:image\/(png|jpeg);base64,/.test(s.data)&&!seen.has(s.data)){have.push({data:s.data,w:+s.w||300,h:+s.h||100,name:String(s.name||'Signature').slice(0,40),...(+s.size>=20&&+s.size<=1000?{size:+s.size}:{})});seen.add(s.data);n++}}
     sigStoreSet(have);toast(n?`Restored ${n} signature${n>1?'s':''}`:'Those signatures are already saved');
   }catch(err){toast('That file is not a PDF Studio signature backup',4000)}
+};
+window.sigRemember=a=>{
+  if(!a||a.t!=='img')return;const l=list(),i=l.findIndex(x=>x.data===a.data);if(i<0)return;
+  l[i].size=Math.round(a.w);sigStoreSet(l);toast('Size saved - "'+(l[i].name||'Signature')+'" will be placed this size from now on',3500);
 };
 ACTS.sigmgr=openMgr;ACTS.sigadd=()=>openSig();
 // ask the browser to keep this data permanently (not clear it when space is low)
