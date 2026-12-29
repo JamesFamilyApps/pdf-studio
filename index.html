@@ -592,8 +592,10 @@ function redo(){if(!S.fut.length)return;S.hist.push(snapshot());restore(S.fut.po
 /* ============================================================ loading */
 async function addPdf(bytes,name){
   const task=pdfjsLib.getDocument({data:bytes.slice(),fontExtraProperties:true});
-  task.onPassword=(cb,reason)=>{const pw=prompt(reason===2?'Wrong password. Try again:':'This PDF is password protected. Enter the password:');pw===null?task.destroy():cb(pw)};
+  let usedPw='';
+  task.onPassword=(cb,reason)=>{const pw=prompt(reason===2?'Wrong password. Try again:':'This PDF is password protected. Enter the password:');if(pw===null)task.destroy();else{usedPw=pw;cb(pw)}};
   const pdf=await task.promise;
+  try{const d=await decryptPdf(bytes,usedPw);if(d)bytes=d}catch(e){console.warn('could not unlock for editing',e);toast('This PDF is protected and may not save correctly: '+(e.message||e),6000)}
   const doc={id:nextId('d'),name,bytes,pdf};
   const out=[];
   for(let i=1;i<=pdf.numPages;i++){
@@ -1978,7 +1980,7 @@ async function getSrc(fileInput){
   const f=fileInput&&fileInput.files[0];
   if(f){
     if(isImg(f))throw new Error('Choose a PDF file here (to turn pictures into a PDF use "JPG to PDF").');
-    return{bytes:new Uint8Array(await f.arrayBuffer()),name:baseName(f.name)};
+    const raw=new Uint8Array(await f.arrayBuffer());let b=raw;try{b=(await decryptPdf(raw))||raw}catch(e){console.warn(e)}return{bytes:b,name:baseName(f.name)};
   }
   if(!S.pages.length)throw new Error('Open a PDF first, or choose a file below.');
   commitTyping();
@@ -2110,7 +2112,7 @@ merge:{title:'Merge PDF',merge:true,
   for(const it of MERGE){
     prog(`File ${++i} of ${MERGE.length}…`);await tick();
     if(it.img){await addImagePage(out,it.file,{size:'fit',margin:0})}
-    else{const bytes=it.cur?await buildPdf(S.pages):new Uint8Array(await it.file.arrayBuffer());
+    else{const bytes=it.cur?await buildPdf(S.pages):await(async()=>{const r=new Uint8Array(await it.file.arrayBuffer());try{return(await decryptPdf(r))||r}catch(e){return r}})();
       const d=await loadLib(bytes);(await out.copyPages(d,d.getPageIndices())).forEach(p=>out.addPage(p))}
   }
   out.setProducer('PDF Studio');
@@ -2355,6 +2357,129 @@ $('#histQ').addEventListener('input',histRender);
 $('#histClear').onclick=async()=>{if(confirm('Clear the whole history list? Your saved files are not touched.')){await hTx('readwrite',s=>s.clear());histRender()}};
 const _activate=activate;activate=function(id){hideHist();return _activate(id)};
 ACTS.history=showHist;
+/* ============================================================ open "protected" PDFs (permissions-only encryption) so they can be edited and saved
+   Many official forms are encrypted only to restrict editing; they open without a password. The export library cannot read
+   those, so the file is decrypted once, when opened (standard security handler, RC4 and AES-128, revisions 2-4). */
+window.decryptPdf=(()=>{
+const L=PDFLib;
+const PAD=Uint8Array.from([0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,0x01,0x08,0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,0x64,0x53,0x69,0x7A]);
+function md5(m){
+  const S=[7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21];
+  const K=new Int32Array(64);for(let i=0;i<64;i++)K[i]=Math.floor(Math.abs(Math.sin(i+1))*4294967296)|0;
+  const n=m.length,blocks=((n+8)>>>6)+1,buf=new Uint8Array(blocks*64);buf.set(m);buf[n]=0x80;
+  const dv=new DataView(buf.buffer);dv.setUint32(buf.length-8,(n<<3)>>>0,true);dv.setUint32(buf.length-4,Math.floor(n/536870912),true);
+  let a0=0x67452301,b0=0xefcdab89|0,c0=0x98badcfe|0,d0=0x10325476;
+  for(let o=0;o<buf.length;o+=64){
+    const M=new Int32Array(16);for(let i=0;i<16;i++)M[i]=dv.getInt32(o+i*4,true);
+    let A=a0,B=b0,C=c0,D=d0;
+    for(let i=0;i<64;i++){
+      let F,g;
+      if(i<16){F=(B&C)|(~B&D);g=i}else if(i<32){F=(D&B)|(~D&C);g=(5*i+1)%16}else if(i<48){F=B^C^D;g=(3*i+5)%16}else{F=C^(B|~D);g=(7*i)%16}
+      F=(F+A+K[i]+M[g])|0;A=D;D=C;C=B;B=(B+((F<<S[i])|(F>>>(32-S[i]))))|0;
+    }
+    a0=(a0+A)|0;b0=(b0+B)|0;c0=(c0+C)|0;d0=(d0+D)|0;
+  }
+  const out=new Uint8Array(16),ov=new DataView(out.buffer);ov.setInt32(0,a0,true);ov.setInt32(4,b0,true);ov.setInt32(8,c0,true);ov.setInt32(12,d0,true);return out;
+}
+function rc4(key,data){
+  const s=new Uint8Array(256);for(let i=0;i<256;i++)s[i]=i;
+  for(let i=0,j=0;i<256;i++){j=(j+s[i]+key[i%key.length])&255;[s[i],s[j]]=[s[j],s[i]]}
+  const out=new Uint8Array(data.length);
+  for(let k=0,i=0,j=0;k<data.length;k++){i=(i+1)&255;j=(j+s[i])&255;[s[i],s[j]]=[s[j],s[i]];out[k]=data[k]^s[(s[i]+s[j])&255]}
+  return out;
+}
+const cat=(...a)=>{const o=new Uint8Array(a.reduce((n,x)=>n+x.length,0));let p=0;for(const x of a){o.set(x,p);p+=x.length}return o};
+const toStr=b=>{let s='';for(let i=0;i<b.length;i+=8192)s+=String.fromCharCode.apply(null,b.subarray(i,i+8192));return s};
+const toBytes=s=>{const b=new Uint8Array(s.length);for(let i=0;i<s.length;i++)b[i]=s.charCodeAt(i)&255;return b};
+/* a PDF string starting at s[i]: literal (..) or hex <..> */
+function readStr(s,i){
+  while(/\s/.test(s[i]))i++;
+  if(s[i]==='<'){const e=s.indexOf('>',i);const h=s.slice(i+1,e).replace(/\s/g,'');const o=[];for(let k=0;k<h.length;k+=2)o.push(parseInt(h.substr(k,2).padEnd(2,'0'),16));return Uint8Array.from(o)}
+  if(s[i]!=='(')return null;
+  let d=1,o=[];i++;
+  for(;i<s.length&&d>0;i++){
+    let c=s[i];
+    if(c==='\\'){
+      const n=s[++i];
+      if(n==='n')o.push(10);else if(n==='r')o.push(13);else if(n==='t')o.push(9);else if(n==='b')o.push(8);else if(n==='f')o.push(12);
+      else if(/[0-7]/.test(n)){let v=n;while(v.length<3&&/[0-7]/.test(s[i+1]))v+=s[++i];o.push(parseInt(v,8)&255)}
+      else if(n==='\r'){if(s[i+1]==='\n')i++}else if(n==='\n'){}else o.push(n.charCodeAt(0));
+    }else if(c==='('){d++;o.push(40)}else if(c===')'){d--;if(d>0)o.push(41)}else o.push(c.charCodeAt(0)&255);
+  }
+  return Uint8Array.from(o);
+}
+async function aesDec(key,data){
+  if(data.length<32||data.length%16)return data.length<32?new Uint8Array(0):data;
+  const k=await crypto.subtle.importKey('raw',key,'AES-CBC',false,['decrypt']);
+  return new Uint8Array(await crypto.subtle.decrypt({name:'AES-CBC',iv:data.subarray(0,16)},k,data.subarray(16)));
+}
+return async function decryptPdf(bytes,password){
+  const head=toStr(bytes.subarray(0,Math.min(bytes.length,8192))),tail=toStr(bytes.subarray(Math.max(0,bytes.length-8192)));
+  const em=/\/Encrypt\s+(\d+)\s+(\d+)\s+R/.exec(head)||/\/Encrypt\s+(\d+)\s+(\d+)\s+R/.exec(tail);
+  if(!em)return null;
+  const s=toStr(bytes),encNum=+em[1],encGen=+em[2];
+  const eo=new RegExp('(?:^|[^0-9])'+encNum+'\\s+'+encGen+'\\s+obj').exec(s);if(!eo)throw new Error('encryption dictionary not found');
+  const ed=s.slice(eo.index,s.indexOf('endobj',eo.index));
+  const num=(re,d)=>{const m=re.exec(ed);return m?+m[1]:d};
+  const R=num(/\/R\s+(\d+)/,2),V=num(/\/V\s+(\d+)/,0),P=num(/\/P\s+(-?\d+)/,0);
+  if(R>4||V>4)throw new Error('unsupported encryption (revision '+R+')');
+  const lens=[...ed.matchAll(/\/Length\s+(\d+)/g)].map(m=>+m[1]),keyLen=R===2?5:Math.min(16,Math.max(5,(lens.length?Math.max(...lens):40)/8|0));
+  const aes=R===4&&/\/CFM\s*\/AESV2/.test(ed);
+  const encMeta=!/\/EncryptMetadata\s+false/.test(ed);
+  const oi=ed.search(/\/O\s*[(<]/),ui=ed.search(/\/U\s*[(<]/);
+  const O=readStr(ed,oi+2),U=readStr(ed,ui+2);
+  const idm=/\/ID\s*\[/.exec(head)||/\/ID\s*\[/.exec(tail),ID0=idm?readStr(idm.input,idm.index+idm[0].length)||new Uint8Array(0):new Uint8Array(0);
+  const pwb=toBytes(password||'').subarray(0,32),pw=cat(pwb,PAD).subarray(0,32);
+  const p=new Uint8Array(4);new DataView(p.buffer).setInt32(0,P,true);
+  let h=md5(cat(pw,O.subarray(0,32),p,ID0,(R>=4&&!encMeta)?Uint8Array.of(255,255,255,255):new Uint8Array(0)));
+  if(R>=3)for(let i=0;i<50;i++)h=md5(h.subarray(0,keyLen));
+  const key=h.slice(0,keyLen);
+  // check the password really works before touching anything
+  let chk;
+  if(R===2)chk=rc4(key,PAD);
+  else{chk=rc4(key,md5(cat(PAD,ID0)));for(let i=1;i<=19;i++)chk=rc4(key.map(b=>b^i),chk)}
+  const ok=R===2?chk.every((b,i)=>b===U[i]):chk.subarray(0,16).every((b,i)=>b===U[i]);
+  if(!ok)throw new Error('this PDF needs a password to edit');
+  const objKey=(n,g)=>md5(cat(key,Uint8Array.of(n&255,(n>>8)&255,(n>>16)&255,g&255,(g>>8)&255),aes?Uint8Array.of(0x73,0x41,0x6c,0x54):new Uint8Array(0))).subarray(0,Math.min(keyLen+5,16));
+  const dec=async(n,g,d)=>aes?aesDec(objKey(n,g),d):rc4(objKey(n,g),d);
+  // pass 1 (on the raw file): decrypt the object streams so the library can read what is inside them
+  const re=/(\d+)\s+(\d+)\s+obj\b/g,direct=new Set(),pieces=[];let last=0,mm;
+  while((mm=re.exec(s))){
+    const n=+mm[1],g=+mm[2];direct.add(n+' '+g);
+    const hs=mm.index+mm[0].length,si=s.indexOf('stream',hs),eoi=s.indexOf('endobj',hs);
+    if(si<0||(eoi>=0&&eoi<si))continue;
+    const dict=s.slice(hs,si);let ds=si+6;if(s[ds]==='\r'&&s[ds+1]==='\n')ds+=2;else if(s[ds]==='\n'||s[ds]==='\r')ds++;
+    const lm=/\/Length\s+(\d+)(?!\s+\d+\s+R)/.exec(dict);let de=-1;
+    if(lm&&/^\s*endstream/.test(s.substr(ds+ +lm[1],12)))de=ds+ +lm[1];
+    if(de<0){const k=s.indexOf('endstream',ds);if(k<0)continue;de=k;if(s[de-1]==='\n')de--;if(s[de-1]==='\r')de--}
+    re.lastIndex=de;
+    if(!/\/Type\s*\/ObjStm/.test(dict))continue;
+    const nd=await dec(n,g,toBytes(s.slice(ds,de)));
+    pieces.push(s.slice(last,hs),dict.replace(/\/Length\s+\d+(\s+\d+\s+R)?/,'/Length '+nd.length),'stream\n',toStr(nd));last=de;
+  }
+  pieces.push(s.slice(last));
+  const doc=await L.PDFDocument.load(toBytes(pieces.join('')),{ignoreEncryption:true,throwOnInvalidObject:false,updateMetadata:false});
+  // pass 2: strings and streams of the ordinary objects
+  const hex=b=>Array.from(b,x=>x.toString(16).padStart(2,'0')).join('');
+  const isStr=o=>o instanceof L.PDFString||o instanceof L.PDFHexString;
+  const fix=async(o,n,g)=>{
+    if(o instanceof L.PDFDict){for(const[k,v]of o.entries()){if(isStr(v))o.set(k,L.PDFHexString.of(hex(await dec(n,g,v.asBytes()))));else await fix(v,n,g)}}
+    else if(o instanceof L.PDFArray){for(let i=0;i<o.size();i++){const v=o.get(i);if(isStr(v))o.set(i,L.PDFHexString.of(hex(await dec(n,g,v.asBytes()))));else await fix(v,n,g)}}
+  };
+  for(const[ref,obj]of doc.context.enumerateIndirectObjects()){
+    const n=ref.objectNumber,g=ref.generationNumber;
+    if(!direct.has(n+' '+g)||(n===encNum&&g===encGen))continue;
+    if(obj instanceof L.PDFRawStream){
+      const t=String(obj.dict.get(L.PDFName.of('Type')));
+      if(t==='/XRef'||t==='/ObjStm')continue;
+      await fix(obj.dict,n,g);
+      if(!(t==='/Metadata'&&!encMeta))obj.contents=await dec(n,g,obj.contents);
+    }else await fix(obj,n,g);
+  }
+  doc.context.trailerInfo.Encrypt=undefined;doc.context.delete(L.PDFRef.of(encNum,encGen));
+  return doc.save({useObjectStreams:false});
+};
+})();
 </script>
 </body>
 </html>
