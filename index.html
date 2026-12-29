@@ -2800,6 +2800,7 @@ function showLaunch(){qt.classList.remove('show');launch.classList.add('show')}
 function draw(){
   const q=E('qtQ').value.toLowerCase().trim(),g=E('qtGrid');g.innerHTML='';let c=0;
   for(const t of TILES){
+    if(t.k==='na')continue; /* only tools that work are shown */
     if(q&&!(t.n+' '+t.d).toLowerCase().includes(q))continue;c++;
     const b=document.createElement('button');b.className='tile'+(t.k==='na'?' na':'');
     b.innerHTML=`<div class="gi" style="background:${t.c}">${t.g}</div><b>${t.n}</b><span class="d">${t.d}</span>`+(t.k==='na'?'<span class="bd2">Not available</span>':t.nw?'<span class="bd2 nw">New</span>':'');
