@@ -2847,6 +2847,13 @@ st.textContent=`#sigMgr{width:min(560px,94vw)}
 .sigstrip .chip:hover{border-color:var(--accent)}.sigstrip .chip img{height:100%;display:block}
 .sigstrip .more{font-size:12px;color:var(--muted);align-self:center;cursor:pointer;background:none;border:0;padding:0 4px}
 #sigMenuList button img{height:24px;background:#fff;border:1px solid var(--line);border-radius:4px;padding:1px 3px;margin-right:8px;vertical-align:middle}
+#savedSigs .s2{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:5px;width:150px}
+#savedSigs .s2 .pic{background:#fff;border-radius:5px;height:50px;display:grid;place-items:center;cursor:pointer}
+#savedSigs .s2 .pic img{max-width:100%;max-height:100%}
+#savedSigs .s2 .cap{display:flex;align-items:center;gap:2px;margin-top:4px;font-size:12px}
+#savedSigs .s2 .cap span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#savedSigs .s2 .cap button{padding:0 5px;border:0;background:none;color:var(--muted);cursor:pointer}
+#savedSigs .s2 .cap button:hover{color:var(--text)}
 #sigMenuList .none{padding:6px 14px;color:var(--muted);font-size:12px}`;
 document.head.appendChild(st);
 
@@ -2875,7 +2882,7 @@ function renderMgr(){
   l.forEach((s,i)=>{
     const r=document.createElement('div');r.className='sgrow';
     r.innerHTML='<div class="th"><img alt=""></div><input type="text" maxlength="40" aria-label="Name"><button>Use</button><button title="Delete">✕</button>';
-    r.querySelector('img').src=s.data;const inp=r.querySelector('input');inp.value=s.name||'Signature';
+    r.querySelector('img').src=s.data;const inp=r.querySelector('input');inp.value=s.name||'Signature';inp.placeholder='Name this signature';inp.title='Click to rename';inp.onfocus=()=>inp.select();inp.onkeydown=e=>{if(e.key==='Enter')inp.blur()};
     inp.onchange=()=>{const a=list();if(a[i]){a[i].name=inp.value.trim()||'Signature';sigStoreSet(a)}};
     const[use,del]=r.querySelectorAll('button');
     use.onclick=()=>{mgr.close();place(s)};
@@ -2884,6 +2891,20 @@ function renderMgr(){
   });
 }
 function openMgr(){renderMgr();if(!mgr.open)mgr.showModal()}
+renderSaved=function(){
+  const box=E('savedSigs'),l=list();box.innerHTML='';
+  if(l.length){const t=document.createElement('div');t.style.cssText='width:100%;color:var(--muted);font-size:12px';t.textContent='My signatures - click one to use it, or the pencil to rename:';box.appendChild(t)}
+  l.forEach((s,i)=>{
+    const d=document.createElement('div');d.className='s2';
+    d.innerHTML='<div class="pic"><img alt=""></div><div class="cap"><span></span><button title="Rename">✎</button><button title="Delete">✕</button></div>';
+    d.querySelector('img').src=s.data;d.querySelector('span').textContent=s.name||'Signature';
+    d.querySelector('.pic').onclick=()=>{usePending(s);sigDlg.close()};
+    const[rn,dl]=d.querySelectorAll('button');
+    rn.onclick=()=>{const n=prompt('Name for this signature:',s.name||'Signature');if(n===null)return;const a=list();if(a[i]){a[i].name=n.trim().slice(0,40)||'Signature';sigStoreSet(a);renderSaved()}};
+    dl.onclick=()=>{if(!confirm('Delete "'+(s.name||'Signature')+'"?'))return;const a=list();a.splice(i,1);sigStoreSet(a);renderSaved()};
+    box.appendChild(d);
+  });
+};
 function refresh(){renderMenu();renderStrip();if(mgr.open)renderMgr()}
 const _set=sigStoreSet;sigStoreSet=function(a){_set(a);refresh()};
 E('sgClose').onclick=()=>mgr.close();
