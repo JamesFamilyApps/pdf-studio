@@ -1166,7 +1166,7 @@ async function editTextClick(e,el){
 }
 function placePending(el,pt){
   const im=S.pending;if(!im)return;const p=el._p;
-  const w=Math.min(im.w0,p.w*.4),h=w*im.h/im.w;
+  const w=Math.min(im.w0,p.w*(im.fixed?.9:.4)),h=w*im.h/im.w;
   const a={id:nextId('a'),t:'img',x:Math.max(0,pt[0]-w/2),y:Math.max(0,pt[1]-h/2),w,h,data:im.data};
   mutate(()=>p.annots.push(a));S.pending=null;setTool('select');
   toast('Drag to move, use the corner to resize');
@@ -1540,8 +1540,9 @@ function cropCanvas(c){
 }
 function usePending(s){
   S.placeFrom='sign';
-  S.pending={data:s.data,w:s.w,h:s.h,w0:Math.min(220,s.w/4)};
+  S.pending={data:s.data,w:s.w,h:s.h,w0:Math.min(220,s.w/4),fixed:!!s.size};
   if(!S.pending.w0||S.pending.w0<60)S.pending.w0=160;
+  if(s.size)S.pending.w0=s.size;
   setTool('place');
 }
 $('#sigUse').onclick=()=>{
@@ -2830,7 +2831,7 @@ if(!S.pages.length){if(pref==='quick')showQuick();else if(pref!=='editor')launch
 const E=id=>document.getElementById(id);
 const mgr=document.createElement('dialog');mgr.id='sigMgr';
 mgr.innerHTML=`<div class="dlg"><h2>My signatures</h2>
-<p style="margin:0 0 10px;color:var(--muted);font-size:12.5px">Kept on this device, ready to place with one click from the <b>Sign</b> menu or the Tools panel. Anyone using this computer account can use them.</p>
+<p style="margin:0 0 10px;color:var(--muted);font-size:12.5px">Set the <b>size</b> of each signature here and it is remembered every time you place it. Kept on this device, ready to place with one click from the <b>Sign</b> menu or the Tools panel. Anyone using this computer account can use them.</p>
 <div id="sgList"></div>
 <div class="row" style="gap:8px;margin-top:14px;flex-wrap:wrap"><button class="primary" id="sgAdd">Add a signature…</button><button id="sgBackup">Back up to a file</button><button id="sgRestore">Restore from a file</button><input type="file" id="sgFile" accept="application/json,.json" hidden></div>
 <div class="row" style="justify-content:flex-end;margin-top:14px"><button id="sgClose">Close</button></div></div>`;
@@ -2854,6 +2855,10 @@ st.textContent=`#sigMgr{width:min(560px,94vw)}
 #savedSigs .s2 .cap span{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #savedSigs .s2 .cap button{padding:0 5px;border:0;background:none;color:var(--muted);cursor:pointer}
 #savedSigs .s2 .cap button:hover{color:var(--text)}
+#sigMgr .szrow{flex:0 0 100%;display:flex;align-items:center;gap:10px;padding-left:2px;font-size:12px;color:var(--muted)}
+#sigMgr .szrow input{flex:1;min-width:0}
+#sigMgr .szrow b{font-weight:400;min-width:150px;color:var(--text)}
+#sigMgr .szrow button{padding:1px 9px;font-size:12px}
 #sigMenuList .none{padding:6px 14px;color:var(--muted);font-size:12px}`;
 document.head.appendChild(st);
 
@@ -2884,7 +2889,17 @@ function renderMgr(){
     r.innerHTML='<div class="th"><img alt=""></div><input type="text" maxlength="40" aria-label="Name"><button>Use</button><button title="Delete">✕</button>';
     r.querySelector('img').src=s.data;const inp=r.querySelector('input');inp.value=s.name||'Signature';inp.placeholder='Name this signature';inp.title='Click to rename';inp.onfocus=()=>inp.select();inp.onkeydown=e=>{if(e.key==='Enter')inp.blur()};
     inp.onchange=()=>{const a=list();if(a[i]){a[i].name=inp.value.trim()||'Signature';sigStoreSet(a)}};
-    const[use,del]=r.querySelectorAll('button');
+    const[use,del]=r.querySelectorAll(':scope > button');
+    r.style.flexWrap='wrap';
+    const def=(()=>{const d=Math.round(Math.min(220,s.w/4));return d<60?160:d})(),cur=s.size||def,sz=document.createElement('div');sz.className='szrow';
+    sz.innerHTML='<span>Size</span><input type="range" min="40" max="420" step="5"><b></b><button title="Go back to the automatic size">Reset</button>';
+    const rg=sz.querySelector('input'),lab=sz.querySelector('b'),rs=sz.querySelector('button');rg.value=cur;
+    const show=v=>{lab.textContent=(v/72*2.54).toFixed(1)+' cm / '+(v/72).toFixed(1)+' in wide'+(s.size?'':' (automatic)')};show(cur);
+    rg.oninput=()=>{lab.textContent=(rg.value/72*2.54).toFixed(1)+' cm / '+(rg.value/72).toFixed(1)+' in wide';r.querySelector('.th').style.width=Math.max(60,Math.min(200,rg.value*.5))+'px'};
+    rg.onchange=()=>{const a=list();if(a[i]){a[i].size=+rg.value;sigStoreSet(a)}};
+    rs.onclick=()=>{const a=list();if(a[i]){delete a[i].size;sigStoreSet(a)}};
+    r.querySelector('.th').style.width=Math.max(60,Math.min(200,cur*.5))+'px';
+    r.appendChild(sz);
     use.onclick=()=>{mgr.close();place(s)};
     del.onclick=()=>{if(!confirm('Delete "'+(s.name||'Signature')+'"?'))return;const a=list();a.splice(i,1);sigStoreSet(a)};
     box.appendChild(r);
@@ -2921,7 +2936,7 @@ E('sgFile').onchange=async e=>{
   try{
     const j=JSON.parse(await f.text());if(j.app!=='pdf-studio-signatures'||!Array.isArray(j.items))throw 0;
     const have=list(),seen=new Set(have.map(x=>x.data));let n=0;
-    for(const s of j.items){if(s&&/^data:image\/(png|jpeg);base64,/.test(s.data)&&!seen.has(s.data)){have.push({data:s.data,w:+s.w||300,h:+s.h||100,name:String(s.name||'Signature').slice(0,40)});seen.add(s.data);n++}}
+    for(const s of j.items){if(s&&/^data:image\/(png|jpeg);base64,/.test(s.data)&&!seen.has(s.data)){have.push({data:s.data,w:+s.w||300,h:+s.h||100,name:String(s.name||'Signature').slice(0,40),...(+s.size>=20&&+s.size<=1000?{size:+s.size}:{})});seen.add(s.data);n++}}
     sigStoreSet(have);toast(n?`Restored ${n} signature${n>1?'s':''}`:'Those signatures are already saved');
   }catch(err){toast('That file is not a PDF Studio signature backup',4000)}
 };
@@ -2946,7 +2961,7 @@ function move(e){
   if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom){off();return}
   if(src!==im.data){g.src=im.data;src=im.data}
   const pe=e.target&&e.target.closest&&e.target.closest('.page'),p=pe&&pe._p;
-  const wPts=Math.min(im.w0,(p?p.w:Infinity)*.4),w=wPts*S.scale,h=w*im.h/im.w;
+  const wPts=Math.min(im.w0,(p?p.w:Infinity)*(im.fixed?.9:.4)),w=wPts*S.scale,h=w*im.h/im.w;
   g.style.width=w+'px';g.style.height=h+'px';
   g.style.transform=`translate(${e.clientX-w/2}px,${e.clientY-h/2}px)`;
   g.style.display='block';document.body.classList.add('ghostOn');
