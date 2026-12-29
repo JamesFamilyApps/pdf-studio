@@ -200,7 +200,20 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 @media (max-height:720px){.cm button{padding:4px 12px}}
 #tabbar{overflow-x:auto;overflow-y:hidden;scrollbar-width:thin}
 #tabbar .tab{flex:0 1 220px;min-width:130px;cursor:pointer;border-radius:7px 7px 0 0;border-bottom:0;white-space:nowrap}
-#tabbar #tabHome{flex:0 0 auto;min-width:0}
+#tabbar #tabHome,#tabbar #tabHist{flex:0 0 auto;min-width:0}
+body.histOn #tabbar .tab.active:not(#tabHist){background:transparent;border-color:transparent;color:var(--muted)}
+#histPane{position:absolute;inset:0;background:var(--view);z-index:6;display:none;flex-direction:column;overflow:auto;padding:22px 28px}
+#histPane.show{display:flex}
+#histPane .hhead{display:flex;align-items:center;gap:12px;margin-bottom:14px;flex-wrap:wrap}
+#histPane h1{margin:0;font-size:20px;font-weight:600;flex:1}
+#histPane input{min-width:220px}
+#histList{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.hrow{display:flex;align-items:center;gap:16px;padding:11px 16px;border-bottom:1px solid var(--line)}.hrow:last-child{border-bottom:0}
+.hmain{flex:1;min-width:0}.hname{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hwhere{color:var(--muted);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hmeta{text-align:right;font-size:12.5px;white-space:nowrap}.hmeta span{color:var(--muted)}
+.hact{display:flex;gap:6px}.hact button{padding:4px 10px}
+.hempty{padding:40px;text-align:center;color:var(--muted)}
 #tabbar .tab.active{background:var(--panel);border-color:var(--line);color:var(--text)}
 .tab .tname{flex:1;overflow:hidden;text-overflow:ellipsis}
 .tab .dot{color:var(--accent);font-size:17px;line-height:1}
@@ -305,6 +318,7 @@ body.dragging,body.dragging *{user-select:none!important}
 
 <div id="tabbar">
   <button class="tab active" id="tabHome">Home</button>
+  <button class="tab" id="tabHist">History</button>
 </div>
 
 <div id="toolbar">
@@ -361,6 +375,7 @@ body.dragging,body.dragging *{user-select:none!important}
   </aside>
   <section id="view">
     <div id="pages"></div>
+    <div id="histPane"><div class="hhead"><h1>History</h1><input type="search" id="histQ" placeholder="Search saved documents"><button id="histClear" hidden>Clear history</button></div><div id="histList"></div></div>
     <div id="empty">
       <div class="card">
         <div class="big" data-i="file"></div>
@@ -619,7 +634,7 @@ async function openFiles(files){
     busy(true,'Opening…');const pages=await filesToPages([f]);busy(false);
     if(!pages.length)continue;
     commitTyping();
-    const t={...blankState(),id:nextId('t'),pages,name:f.name.replace(/\.[^.]+$/,'')||'document'};
+    const t={...blankState(),id:nextId('t'),pages,name:f.name.replace(/\.[^.]+$/,'')||'document',path:window.__nextPath||null,handle:S._nextHandle||null};window.__nextPath=null;S._nextHandle=null;
     S.tabs.push(t);activate(t.id);$('#view').scrollTop=0;updateCur();
   }
 }
@@ -1421,6 +1436,18 @@ async function pickFile(name){
 }
 async function savePdf(pages,name,saveAs){
   if(!S.pages.length)return;commitTyping();
+  if(window.desktop&&desktop.saveFile){
+    busy(true,'Saving…');
+    try{
+      const whole=!pages,list=pages||S.pages,bytes=await buildPdf(list);
+      const r=await desktop.saveFile({name:name||(S.name+(S.path?'':'-edited')+'.pdf'),bytes,path:(whole&&!saveAs)?S.path:null});
+      if(r){
+        if(whole){S.path=r;S.name=r.split(/[\\/]/).pop().replace(/\.pdf$/i,'')||S.name;S.dirty=false;updateUI()}
+        histAdd({name:r.split(/[\\/]/).pop(),path:r,kind:'desktop',bytes:bytes.length,pages:list.length});toast('Saved to '+r,4500);
+      }
+    }catch(e){console.error(e);toast('Sorry, saving failed: '+(e.message||e),6000)}
+    busy(false);return;
+  }
   const whole=!pages;let handle=null,reused=false;
   if(canPick){
     if(whole&&!saveAs&&S.handle){handle=S.handle;reused=true}
@@ -1432,8 +1459,8 @@ async function savePdf(pages,name,saveAs){
     if(handle){
       const w=await handle.createWritable();await w.write(bytes);await w.close();
       if(whole){S.handle=handle;S.name=handle.name.replace(/\.pdf$/i,'')||S.name}
-      toast('Saved as '+handle.name);
-    }else{download(bytes,name||S.name+'-edited.pdf');toast('Saved to your Downloads folder (check your browser\'s download settings to choose a different folder)',5000)}
+      toast('Saved as '+handle.name);histAdd({name:handle.name,kind:'picker',handle,bytes:bytes.length,pages:(pages||S.pages).length});
+    }else{download(bytes,name||S.name+'-edited.pdf');histAdd({name:name||S.name+'-edited.pdf',kind:'download',bytes:bytes.length,pages:(pages||S.pages).length});toast('Saved to your Downloads folder (check your browser\'s download settings to choose a different folder)',5000)}
     if(whole){S.dirty=false;updateUI()}
   }catch(e){
     console.error(e);busy(false);
@@ -1707,9 +1734,9 @@ function thumbContext(e,p,i){
   showCtx(e.clientX,e.clientY);
 }
 /* ---- document tabs: each open file keeps its own pages, edits, undo history and scroll position ---- */
-const TABKEYS=['pages','hist','fut','form','name','dirty','sel','lastSel','cur','query','matches','mi','total','handle'];
+const TABKEYS=['pages','hist','fut','form','name','dirty','sel','lastSel','cur','query','matches','mi','total','handle','path'];
 S.tabs=[];S.tab=null;
-const blankState=()=>({pages:[],hist:[],fut:[],form:{},name:'document',dirty:false,sel:new Set(),lastSel:null,cur:0,query:'',matches:[],mi:-1,total:0,handle:null,scroll:0,q:''});
+const blankState=()=>({pages:[],hist:[],fut:[],form:{},name:'document',dirty:false,sel:new Set(),lastSel:null,cur:0,query:'',matches:[],mi:-1,total:0,handle:null,path:null,scroll:0,q:''});
 function commitTyping(){const a=document.activeElement;if(a&&a!==document.body)a.blur()}
 function stash(){const t=S.tabs.find(t=>t.id===S.tab);if(!t)return;TABKEYS.forEach(k=>t[k]=S[k]);t.scroll=$('#view').scrollTop;t.q=$('#q').value}
 function load(id){
@@ -2269,6 +2296,65 @@ E('tlGo').onclick=async()=>{
 Object.assign(ACTS,Object.fromEntries(Object.keys(TOOLS).map(k=>['t_'+k,()=>openTool(k)])));
 window.PDFTOOLS={compress:async(bytes,lvl)=>{const c={low:[2400,.82],rec:[1700,.66],high:[1200,.5]}[lvl||'rec'];return(await shrinkImages(bytes,c[0],c[1],()=>{})).bytes},parseGroups,makeZip,rasterize,split:null};
 })();
+/* ============================================================ History tab: every document saved, and where */
+const histDb=new Promise(res=>{
+  try{const r=indexedDB.open('pdfstudio-history',1);r.onupgradeneeded=()=>r.result.createObjectStore('h',{keyPath:'id',autoIncrement:true});r.onsuccess=()=>res(r.result);r.onerror=()=>res(null)}catch(e){res(null)}
+});
+const hTx=async(mode,fn)=>{const db=await histDb;if(!db)return null;return new Promise(res=>{const t=db.transaction('h',mode),s=t.objectStore('h');const r=fn(s);t.oncomplete=()=>res(r&&r.result!==undefined?r.result:true);t.onerror=t.onabort=()=>res(null)})};
+const histAll=async()=>(await hTx('readonly',s=>s.getAll()))||[];
+async function histAdd(e){
+  try{
+    const all=await histAll();let ex=null;
+    for(const h of all){
+      if(e.path&&h.path===e.path){ex=h;break}
+      if(!e.path&&e.handle&&h.handle){try{if(await h.handle.isSameEntry(e.handle)){ex=h;break}}catch(_){}}
+      if(e.kind==='download'&&h.kind==='download'&&h.name===e.name){ex=h;break}
+    }
+    const rec=ex?{...ex,...e,id:ex.id,count:(ex.count||1)+1,first:ex.first}:{...e,count:1,first:Date.now()};
+    rec.last=Date.now();
+    await hTx('readwrite',s=>s.put(rec));
+    const extra=(await histAll()).sort((a,b)=>b.last-a.last).slice(300);
+    if(extra.length)await hTx('readwrite',s=>extra.forEach(x=>s.delete(x.id)));
+    if($('#histPane').classList.contains('show'))histRender();
+  }catch(err){console.warn('history',err)}
+}
+const hEsc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const hAgo=t=>{const d=Date.now()-t,m=60000;if(d<m)return'Just now';if(d<60*m)return Math.round(d/m)+' min ago';
+  const D=new Date(t),T=D.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'}),n=new Date();
+  if(D.toDateString()===n.toDateString())return'Today, '+T;if(D.toDateString()===new Date(n-864e5).toDateString())return'Yesterday, '+T;
+  return D.toLocaleDateString([],{day:'numeric',month:'short',year:'numeric'})+', '+T};
+const hSize=n=>n>=1048576?(n/1048576).toFixed(1)+' MB':Math.max(1,Math.round(n/1024))+' KB';
+async function histRender(){
+  const box=$('#histList'),all=(await histAll()).sort((a,b)=>b.last-a.last),q=($('#histQ').value||'').toLowerCase();
+  const list=all.filter(h=>!q||(h.name+' '+(h.path||'')).toLowerCase().includes(q));
+  $('#histClear').hidden=!all.length;
+  if(!list.length){box.innerHTML='<div class="hempty">'+(all.length?'No matches.':'Nothing here yet. Documents you save will be listed here, with where they were saved.')+'</div>';return}
+  box.innerHTML='';
+  for(const h of list){
+    const r=document.createElement('div');r.className='hrow';
+    const where=h.kind==='desktop'?h.path:h.kind==='picker'?'Folder you chose in the Save window (the browser doesn\'t reveal the full path)':'Your browser\'s Downloads folder';
+    r.innerHTML='<div class="hmain"><div class="hname">'+hEsc(h.name)+'</div><div class="hwhere" title="'+hEsc(h.path||where)+'">'+hEsc(where)+'</div></div>'
+     +'<div class="hmeta">'+hAgo(h.last)+'<br><span>'+(h.pages||'?')+' pages · '+hSize(h.bytes||0)+(h.count>1?' · saved '+h.count+'×':'')+'</span></div>'
+     +'<div class="hact"></div>';
+    const act=r.querySelector('.hact'),btn=(t,fn,cls)=>{const b=document.createElement('button');b.textContent=t;if(cls)b.className=cls;b.onclick=fn;act.appendChild(b)};
+    if(h.kind==='desktop'){
+      btn('Open',async()=>{try{const b=await desktop.readFile(h.path);if(!b)return toast('That file has moved or been deleted.',4000);window.__nextPath=h.path;hideHist();await openFiles([new File([b],h.name,{type:'application/pdf'})])}catch(e){toast('Could not open it: '+e.message,4000)}},'primary');
+      btn('Show in folder',()=>desktop.reveal(h.path));
+    }else if(h.kind==='picker'&&h.handle){
+      btn('Open',async()=>{try{if(await h.handle.requestPermission({mode:'read'})!=='granted')return;const f=await h.handle.getFile();hideHist();S._nextHandle=h.handle;await openFiles([f])}catch(e){toast('That file has moved or been deleted.',4000)}},'primary');
+    }
+    btn('Remove',async()=>{await hTx('readwrite',s=>s.delete(h.id));histRender()});
+    box.appendChild(r);
+  }
+}
+function showHist(){commitTyping();$('#histPane').classList.add('show');document.body.classList.add('histOn');$('#tabHist').classList.add('active');histRender()}
+function hideHist(){if(!$('#histPane').classList.contains('show'))return;$('#histPane').classList.remove('show');document.body.classList.remove('histOn');$('#tabHist').classList.remove('active')}
+$('#tabHist').addEventListener('click',showHist);
+$('#tabHome').addEventListener('click',hideHist);
+$('#histQ').addEventListener('input',histRender);
+$('#histClear').onclick=async()=>{if(confirm('Clear the whole history list? Your saved files are not touched.')){await hTx('readwrite',s=>s.clear());histRender()}};
+const _activate=activate;activate=function(id){hideHist();return _activate(id)};
+ACTS.history=showHist;
 </script>
 </body>
 </html>
