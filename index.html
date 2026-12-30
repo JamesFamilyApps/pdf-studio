@@ -308,6 +308,7 @@ body.dragging,body.dragging *{user-select:none!important}
       <button data-click="#bZoomOut" data-i="minus" data-need>Zoom out</button>
       <button data-act="fit" data-need>Fit to width</button>
       <button data-act="actual" data-need>Actual size (100%)</button>
+      <button data-act="linkhl">✓ Highlight links</button>
       <hr>
       <button data-click="#bSide" data-i="thumbs">Page thumbnails</button>
       <button data-click="#bPanel" data-i="panel">Tools pane</button>
@@ -364,6 +365,7 @@ body.dragging,body.dragging *{user-select:none!important}
   <input id="pgNum" type="number" min="1" value="1" title="Page number">
   <span id="pgTot">/ 0</span>
   <button class="ib" id="bNext" title="Next page" data-i="down"></button>
+  <button class="bd" id="bJump" hidden title="Go back to where you were before the link or bookmark (Alt+Left)">↩ Back</button>
   <span class="sep"></span>
   <button class="ib" id="bZoomOut" title="Zoom out" data-i="minus"></button>
   <select id="zoom" title="Zoom"><option value="fit">Fit width</option><option value="0.5">50%</option><option value="0.75">75%</option><option value="1">100%</option><option value="1.25">125%</option><option value="1.5">150%</option><option value="2">200%</option><option value="3">300%</option></select>
@@ -3139,6 +3141,9 @@ window.lkApply=async(out,pages)=>{
 const st=document.createElement('style');
 st.textContent=`.lnkbox{position:absolute;box-sizing:border-box;border:1.5px dashed #1473e6;background:rgba(20,115,230,.13);pointer-events:none;border-radius:2px}
 body[data-tool=link] .cap{cursor:crosshair}
+.lnkvis{position:absolute;box-sizing:border-box;border-bottom:2px solid #1a5fd0;background:rgba(26,95,208,.15);pointer-events:none}
+body.nolinkhl .lnkvis{display:none}
+#bJump{white-space:nowrap}#bJump[hidden]{display:none}
 #pages.onlink,#pages.onlink *{cursor:pointer!important}
 #side.bmmode .olabel,#side.bmmode .otool,#side.bmmode #thumbs{display:none}
 #bmPane{display:none;flex:1;flex-direction:column;min-height:0}
@@ -3160,11 +3165,11 @@ body[data-tool=link] .cap{cursor:crosshair}
 #lnkDlg{width:min(430px,94vw)}#lnkDlg .opt{display:flex;gap:8px;align-items:center;margin:10px 0 4px}#lnkDlg input[type=text],#lnkDlg input[type=number]{flex:1;min-width:0}`;
 document.head.appendChild(st);
 window.lkDraw=el=>{
-  const p=el._p;if(S.tool!=='link'||!p.links)return;
+  const p=el._p;if(!p.links)return;const tool=S.tool==='link';
   for(const l of p.links){
-    const d=document.createElement('div');d.className='lnkbox';d.dataset.id=l.id;
+    const d=document.createElement('div');d.className=tool?'lnkbox':'lnkvis';d.dataset.id=l.id;
     d.style.left=`calc(var(--s)*${l.x}px)`;d.style.top=`calc(var(--s)*${l.y}px)`;d.style.width=`calc(var(--s)*${l.w}px)`;d.style.height=`calc(var(--s)*${l.h}px)`;
-    d.title=l.url?l.url:'Goes to page '+(S.pages.findIndex(q=>q.id===l.pid)+1);
+    if(tool)d.title=l.url?l.url:'Goes to page '+(S.pages.findIndex(q=>q.id===l.pid)+1);
     el._al.appendChild(d);
   }
 };
@@ -3175,10 +3180,29 @@ const linkAt=e=>{
   const pt=toBase(pe._svg,e.clientX,e.clientY);
   return p.links.find(l=>pt[0]>=l.x&&pt[0]<=l.x+l.w&&pt[1]>=l.y&&pt[1]<=l.y+l.h)||null;
 };
+/* where you were before following a link or bookmark */
+const stacks=new Map(),stk=()=>{const k=S.tab||'-';if(!stacks.has(k))stacks.set(k,{b:[],f:[]});return stacks.get(k)};
+const here=()=>{
+  const v=E('view'),vt=v.getBoundingClientRect().top,els=[...document.querySelectorAll('#pages .page')];let best=0;
+  for(let i=0;i<els.length;i++){if(els[i].getBoundingClientRect().top-vt<=8)best=i;else break}
+  const r=els[best]&&els[best].getBoundingClientRect(),p=S.pages[best];
+  return p?{pid:p.id,off:r?(vt-r.top)/Math.max(1,r.height):0}:null;
+};
+const scrollBack=pos=>{
+  const el=pos&&pageElOf(pos.pid);if(!el)return false;
+  const v=E('view');v.scrollTo({top:v.scrollTop+(el.getBoundingClientRect().top-v.getBoundingClientRect().top)+pos.off*el.getBoundingClientRect().height});return true;
+};
+const jb=E('bJump');
+function syncJump(){const s=stk();jb.hidden=!s.b.length}
+function jumpWith(fn){const h=here(),s=stk();fn();if(h){s.b.push(h);if(s.b.length>50)s.b.shift();s.f.length=0}syncJump()}
+function jumpBack(){const s=stk();let t;while((t=s.b.pop())&&!pageElOf(t.pid));if(!t){syncJump();return}const h=here();if(h)s.f.push(h);scrollBack(t);syncJump()}
+function jumpFwd(){const s=stk();let t;while((t=s.f.pop())&&!pageElOf(t.pid));if(!t){syncJump();return}const h=here();if(h)s.b.push(h);scrollBack(t);syncJump()}
+jb.onclick=jumpBack;
+document.addEventListener('keydown',e=>{if(!e.altKey||e.ctrlKey||e.metaKey||typingNow())return;if(e.key==='ArrowLeft'){e.preventDefault();jumpBack()}else if(e.key==='ArrowRight'){e.preventDefault();jumpFwd()}});
 function follow(l){
   if(l.url){if(!SAFE.test(l.url))return toast('That link type is not allowed');window.open(l.url,'_blank','noopener');return}
   const i=S.pages.findIndex(q=>q.id===l.pid);
-  if(i<0)toast('The page this link pointed to was deleted');else goPage(i);
+  if(i<0)toast('The page this link pointed to was deleted');else jumpWith(()=>goPage(i));
 }
 let down=null;
 pagesEl.addEventListener('pointerdown',e=>{down=[e.clientX,e.clientY]},true);
@@ -3249,7 +3273,7 @@ const pageNo=pid=>S.pages.findIndex(q=>q.id===pid)+1;
 function edit(fn){const snap=snapshot(),t=clone(S.bm);fn(t);S.bm=t;pushHist(snap);bmRender()}
 const at=(t,path)=>{let a=t;for(let i=0;i<path.length-1;i++)a=a[path[i]].items;return{arr:a,i:path[path.length-1]}};
 function goTo(b){
-  if(b.pid!=null){const i=pageNo(b.pid)-1;if(i<0)toast('That page was deleted');else goPage(i)}
+  if(b.pid!=null){const i=pageNo(b.pid)-1;if(i<0)toast('That page was deleted');else jumpWith(()=>goPage(i))}
   else if(b.url)follow({url:b.url});
 }
 function row(b,path,depth){
@@ -3290,7 +3314,13 @@ E('bBm').onclick=()=>showMode(!side.classList.contains('bmmode')||side.classList
 E('bSide').addEventListener('click',e=>{if(side.classList.contains('bmmode')){e.stopImmediatePropagation();showMode(false)}},true);
 const _ra=refreshAll;refreshAll=function(){const r=_ra.apply(this,arguments);bmRender();return r};
 const _rb=rebuild;rebuild=function(){const r=_rb.apply(this,arguments);bmRender();return r};
-const _ac=activate;activate=function(){const r=_ac.apply(this,arguments);bmRender();return r};
+const _ac=activate;activate=function(){const r=_ac.apply(this,arguments);bmRender();syncJump();return r};
+
+/* View > Highlight links */
+const hlBtn=document.querySelector('[data-act=linkhl]');
+function hlSync(){const off=localStorage.getItem('pdfstudio.linkhl')==='off';document.body.classList.toggle('nolinkhl',off);if(hlBtn)hlBtn.textContent=(off?'':'✓ ')+'Highlight links'}
+ACTS.linkhl=()=>{localStorage.setItem('pdfstudio.linkhl',localStorage.getItem('pdfstudio.linkhl')==='off'?'on':'off');hlSync()};
+hlSync();
 })();
 </script>
 </body>
